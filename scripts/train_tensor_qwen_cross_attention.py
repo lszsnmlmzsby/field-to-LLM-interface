@@ -925,17 +925,17 @@ class GatedTensorCrossAttention(nn.Module):
         batch, tokens, _dim = tensor.shape
         return tensor.view(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def project_memory(self, dtype, device):
+        """Project the bound field once per inference request; training keeps gradients."""
         memory = self._memory
-        if not self.enabled or memory is None:
-            return hidden_states
-        query = self._split_heads(self.q_proj(self.query_norm(hidden_states)))
+        if memory is None:
+            raise ValueError("Bind field memory before projecting K/V")
         cacheable = not self.training and not torch.is_grad_enabled()
         signature = None
         if cacheable:
             # A different autocast context or in-place parameter update cannot
             # reuse projections produced for the previous numerical context.
-            signature = (query.dtype, query.device, tuple(parameter._version for module in
+            signature = (dtype, device, tuple(parameter._version for module in
                 (self.memory_norm, self.k_proj, self.v_content_proj, self.v_value_proj)
                 for parameter in module.parameters()))
         if cacheable and signature == self._projection_signature:
@@ -950,6 +950,14 @@ class GatedTensorCrossAttention(nn.Module):
                 self._projected_memory, self._projection_signature = (key, value), signature
             else:
                 self._projected_memory = self._projection_signature = None
+        return key, value
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not self.enabled or self._memory is None:
+            return hidden_states
+        query = self._split_heads(self.q_proj(self.query_norm(hidden_states)))
+        key, value = self.project_memory(query.dtype, query.device)
+        cacheable = not self.training and not torch.is_grad_enabled()
         if cacheable and key.shape[0] == 1 and query.shape[0] > 1:
             # Several independent evaluation questions may share ONE field.
             # Explicit zero-stride views keep batch dimensions equal for fused

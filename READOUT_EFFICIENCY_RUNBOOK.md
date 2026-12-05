@@ -1,96 +1,112 @@
-# 单卡生成式场问答性能测试
+# 三方法推理开销比较
 
-独立入口：`scripts/benchmark_readout_efficiency.py`。读取已有训练的 `resolved_config.json`、QA 和 checkpoint；训练目录只读，不启动训练、不评分准确率。默认对照完整数值序列化与训练后的接口，使用同一个冻结 Qwen、同一数值精度和同一批问题。
-
-## 本次选择
-
-| 训练目录（位于 `$FIELD_TO_LLM_RUNS_DIR`） | checkpoint | 来源状态 |
-|---|---|---|
-| `ins_tracer_full_1x1` | `best.pt` | 已完成训练，逐格接口 |
-| `ins_tracer_full_2x2` | `best.pt` | 已完成训练，2×2 接口 |
-| `multisource_v2_3gpu_b48_full_1x1` | `last.pt` | 大数据训练中间版本 |
-
-目录来自“评估 apt 安装对服务器的影响”聊天和现有运行手册。脚本会核验服务器上实际存在的文件、QA 身份和模型配置，保存 checkpoint 的 SHA256、step、epoch、cursor；缺少文件时直接报错。读取中间 checkpoint 时通过同一个文件句柄完成哈希与加载，兼容训练器的原子保存。结果标记来源训练状态。
-
-两组 INS 使用相同 QA 和选择种子，因此可逐题比较 1×1 与 2×2。大数据版本使用自身 QA 与生成预算，单独呈现；其同题序列化对照由脚本自动运行。
+`scripts/benchmark_readout_efficiency.py` 比较完整文本序列化＋冻结 Qwen、`1×1` 场接口和
+`2×2` 场接口。输入来自同一份既有 QA；两个接口分别加载指定 checkpoint。
+输出逐题测量、完整覆盖情况、三方法共同完成集上的对比表及配置和哈希。
 
 ## 测量口径
 
-- 单卡、batch=1、完整词表 greedy，每个答案内部启用文本 KV cache。每个请求重新标准化、编码输入场并构建 memory，不跨问题复用场特征或 K/V。
-- 主计时从内存中的原始数值数组开始，包含标准化、提示构造与分词、数据传输、field encoder、空间 adapter、标量分支、cross-attention、prefill、逐 token 解码和输出解码。使用 GPU 同步的墙钟时间。
-- 场到 memory 的计时包含 encoder、adapter 和标量分支；cross-attention 的 K/V 投影在现有实现中延迟到首次使用，计入 prefill。各段相加与总时间会有少量 Python 调度开销差异。
-- 原始 HDF5 读取在测试准备阶段完成，读盘耗时另存 `source_read_audit.json`；主结果是“原始 CPU 数组 → 回答”，不含模型加载、文件审计、预热、评分或写盘。标准化调用与原数据相同的函数，其中的小型完整性哈希也计时。
-- 多源数据从原始 HDF5 重放，校验所选场与 QA 缓存、归一化记录及题目一致；正式请求内重新标准化。
-- 序列化使用完整矩阵和原有精确数值表示，不截断网格、不选择题目涉及的点、不减少数值精度。超过模型上下文的请求记录 `context_exceeded`，显存不足记录 `oom`。
-- 序列化先在尚未安装接口的 LLM 上运行，其显存不含闲置接口参数；随后加载同一骨干上的接口。两种方法均单独预热。显存报告总峰值、相对于请求开始时常驻内存的增量峰值及 reserved 峰值。
-- 汇总显存取已执行完生成循环的请求峰值；OOM 请求峰值单列为 `oom_peak_allocated_gib`，原始记录完整保留。
+三种方法依次在独立进程中运行，使用同一张独占 GPU、相同 Qwen 权重、tokenizer、
+精度及 attention backend，batch size 固定为 1。每题从内存中的原始 CPU 场开始：
 
-默认五档：1–64、65–256、257–1024、1025–4096、4097–16384 个网格点。每档选 24 道既有验证题，按任务/来源轮转抽取，并保留该档实际最大的网格，覆盖已有的 128×128 边界。固定选择种子，两种方法配对；每档不足 24 题时保留全部，空档也在清单中标明。这是独立的性能采样，不改训练集、数据划分、问题或训练预算，也不生成新的裁剪。`selection.json` 保存每道题的形状、ID 和分组。
+| 指标 | 边界与单位 |
+| --- | --- |
+| 总延迟 | 标准化、提示构造与分词、传输、场编码、LLM prefill、生成及输出解码，ms/query |
+| 首 token 延迟 | 原始场输入至第一个生成 token，ms |
+| 预处理 | 标准化、提示构造与 tokenization；文本方法包含完整矩阵序列化，ms |
+| 场编码 | 传输、field encoder、spatial adapter、numerical encoder、场侧 K/V 投影，ms |
+| 后续解码 | 首 token 后的自回归生成，ms |
+| 输入规模 | 文本 token 数和接口的场特征位置数 M；文本方法 M=0 |
 
-默认运行两种解码：
+接口在场编码阶段显式构建场侧 K/V，后续生成复用本题内的 K/V。
+每题重新标准化、编码并构建位置缓存。HDF5 读取、模型加载、校验、预热、结果写盘
+排除在请求延迟之外；读盘和模型加载时间另存。CUDA 在请求及 GPU 分段计时边界同步，
+三种方法使用同一逐 token 贪心生成循环。
 
-1. `natural`：沿用训练配置中的生成上限和 EOS。报告完整回答 p50/p95、TTFT、吞吐、实际生成 token 数、完成/达到长度上限等状态。`completed_answer_*` 只统计正常结束的回答；`request_ms_*` 同时包含达到上限的已执行请求。
-2. `fixed`：每题固定生成 32 token，忽略 EOS，作为输入规模与计算开销的辅助对照。单独分组，不作为完整回答或准确率结果。跨大小观察趋势时优先查看这一组，再结合自然生成结果解释实际使用成本。
+主比较固定生成 **32 tokens**，遇到 EOS 也继续至预算结束。自然生成组使用配置中的
+相同上限和原生 EOS，另报平均输出长度、正常终止数量、达到长度上限数量及延迟。
 
-每档每种方法/解码尝试预热到 2 个可执行请求，再正式重复 3 次；全档不可执行时保留失败记录。吞吐按 batch=1 串行有效请求时间计算，包括失败尝试；它描述单请求服务成本。加速比只在相同题目、重复编号和解码模式下，两边都完成的请求上计算，并报告配对覆盖数和双方输出长度。
+## 显存统计
 
-## 服务器运行
+每次请求开始前重置峰值。统计使用 PyTorch allocator 的 allocated memory，单位 GiB：
 
-先同步新脚本到现有仓库。沿用当前服务器环境；正式测量期间选中的 GPU 应独占。若训练仍占用全部卡，先让训练正常保存并暂停，测完继续原训练。脚本不会停止任何训练进程。
+| 字段 | 含义 |
+| --- | --- |
+| `peak_allocated_gib` | 本次推理总 allocated 峰值，包含 Qwen 和接口 |
+| `qwen_resident_gib` | 加载冻结 Qwen 后、安装接口前的常驻 allocated 分配 |
+| `peak_above_qwen_gib` | 总峰值减 Qwen 常驻分配；保留接口参数、场侧及文本 K/V、激活与临时张量 |
+| `incremental_peak_gib` | 总峰值减请求开始时的常驻分配，单独作为动态增量诊断 |
+| `peak_reserved_gib` | allocator 的 reserved 峰值 |
+
+“扣除 Qwen”只扣除其常驻分配，推理时产生的 Qwen 文本 K/V 和激活仍计入开销。
+allocated、reserved 和 `nvidia-smi` 的进程占用分别记录，定义见
+[PyTorch CUDA memory management](https://docs.pytorch.org/docs/stable/notes/cuda)。
+已执行请求和 OOM 请求的峰值分别汇总，逐题失败记录保留。
+
+## 采样与公平比较
+
+默认从固定 split 按 1–64、65–256、257–1,024、1,025–4,096、4,097–16,384 cells
+分组，每组 24 题。按任务、来源和长宽比例分层，保留组内最大的既有网格，并记录所有
+实际形状。每组不足 24 题时使用全部既有题；空组保留。采样仅用于推理开销测量。
+
+每方法、每解码模式、每大小组预热到 2 次可执行请求，再重复测量 3 次。
+全组不可执行时保存失败原因。每次正式请求都有 qa_id、repeat、形状、实际输出长度、
+状态和分项耗时；`context_exceeded`、`prompt_limit_exceeded`、`oom`、`length_limit`
+分别记录。三方法对每个预定题目及重复编号都必须留下记录。
+
+`summary.csv` 报告各方法在整个预定样本集上的覆盖、失败、已执行请求的均值和 P50/P95。
+`comparison.csv` / `comparison.md` 的延迟与显存使用**三方法共同完成的 qa_id/repeat**，
+所有速度比使用同一个交集。表中完成数/总数覆盖全部预定请求（含重复）。
+没有共同完成样本时该组保留完成率，比较数值留空。
+
+合表前核验相同 GPU UUID、模型与 tokenizer 身份、精度、backend、软件版本、解码预算、
+采样清单和计时定义。checkpoint 记录 SHA256、step、epoch、cursor；若测量期间
+`1×1` checkpoint 被替换，合表会停止。模型和 checkpoint 加载时间排除规则一致。
+
+## 服务器命令
+
+在实验分支运行，先同步已提交代码。`RUN_1` 和 `RUN_2` 指向最新两组实验目录。
+`best.pt` 表示验证集选出的 checkpoint；测最后一次保存时将两个名字都改为 `last.pt`。
+选择空闲 GPU，正式测量期间保持独占。脚本不管理训练进程。
 
 ```bash
-source /workspace/wyx/f2llm/enter_f2llm.sh
-cd /workspace/wyx/f2llm/tensor-compression
-nvidia-smi
-
-# 这里选物理 GPU 0；如使用其他空闲卡，修改编号。
 export CUDA_VISIBLE_DEVICES=0
 export OMP_NUM_THREADS=1
 export TOKENIZERS_PARALLELISM=false
-```
 
-可先执行审计，只检查既有数据、原始场重放与 checkpoint 类型/数据身份，不加载 Qwen、不运行 GPU 计时。完整模型/分词器/训练配置匹配会在正式运行加载模型后严格检查：
-
-```bash
-python scripts/benchmark_readout_efficiency.py \
-  --run-dir "$FIELD_TO_LLM_RUNS_DIR/ins_tracer_full_1x1" \
-  --checkpoint-name best.pt --training-status completed \
-  --output-dir "$FIELD_TO_LLM_RUNS_DIR/efficiency_audit_$(date +%Y%m%d_%H%M%S)" \
-  --audit-only
-```
-
-三组顺序运行，每次只占用一张卡。每组内部自动运行序列化与接口、自然生成与固定长度两套测试：
-
-```bash
-BENCH_ROOT="$FIELD_TO_LLM_RUNS_DIR/efficiency_$(date +%Y%m%d_%H%M%S)"
-
-for block in 1 2; do
-  python -u scripts/benchmark_readout_efficiency.py \
-    --run-dir "$FIELD_TO_LLM_RUNS_DIR/ins_tracer_full_${block}x${block}" \
-    --checkpoint-name best.pt --training-status completed \
-    --output-dir "$BENCH_ROOT/ins_${block}x${block}" \
-    --split val --area-edges 64 256 1024 4096 16384 \
-    --per-bin 24 --repeats 3 --warmup 2 --fixed-tokens 32 || break
-done
+RUN_1="$FIELD_TO_LLM_RUNS_DIR/multisource_v2_3gpu_b48_full_1x1"
+RUN_2="$FIELD_TO_LLM_RUNS_DIR/multisource_v2_3gpu_b48_full_2x2"
+BENCH="$FIELD_TO_LLM_RUNS_DIR/efficiency_three_methods_$(date +%Y%m%d_%H%M%S)"
+nvidia-smi
 
 python -u scripts/benchmark_readout_efficiency.py \
-  --run-dir "$FIELD_TO_LLM_RUNS_DIR/multisource_v2_3gpu_b48_full_1x1" \
-  --checkpoint-name last.pt --training-status in_progress \
-  --output-dir "$BENCH_ROOT/multisource_v2_1x1_intermediate" \
-  --split val --area-edges 64 256 1024 4096 16384 \
-  --per-bin 24 --repeats 3 --warmup 2 --fixed-tokens 32
+  --run-dir "$RUN_1" --compare-run-dir "$RUN_2" \
+  --checkpoint-name best.pt --compare-checkpoint-name best.pt \
+  --training-status completed --model-dir "$FIELD_TO_LLM_MODEL_DIR" \
+  --split test --area-edges 64 256 1024 4096 16384 \
+  --per-bin 24 --repeats 3 --warmup 2 \
+  --decode-modes fixed natural --fixed-tokens 32 \
+  --output-dir "$BENCH"
 ```
 
-每组最多 120 道独立问题，正式执行 120×3×2×2=1440 次请求，另加预热。实际可执行数和耗时由上下文、网格大小和生成长度决定。首次核对运行链路可使用 `--per-bin 2 --repeats 1`，另建输出目录并标为试跑；论文表格使用正式配置结果。
+同一命令加 `--audit-only` 并使用另一个输出目录，可先检查原始场重放、QA、checkpoint
+类型和采样一致性；模型权重身份、GPU 条件和计时在正式运行时验证。
+三方法最多测量 120×3×2×3=2,160 次正式请求，另加预热。
 
-## 返回结果
+## 输出与论文表格
 
-- `contract.json`：代码版本、checkpoint 步数/哈希、来源训练状态、原配置、模型/分词器身份、GPU/软件环境和计时范围。
-- `selection.json`：固定采样清单、每档题数与任务/来源构成；空档明确保留。
-- `requests.jsonl`：每次请求的延迟分解、显存、实际输出长度/文本、完成状态、重复编号。
-- `warmup.jsonl`：单独保存的预热记录。
-- `summary.csv` / `summary.json`：各大小档的 p50/p95、TTFT、显存、串行吞吐及配对加速比（配对表在 JSON）。
-- `size_trends.png`：自然/固定长度生成的延迟、TTFT 和显存曲线；环境缺少 matplotlib 时保留 CSV/JSON，并提示未绘图。
+| 文件 | 用途 |
+| --- | --- |
+| `comparison.md` | 固定长度和自然 EOS 两张可读对比表 |
+| `comparison.csv` / `comparison.json` | 共同完成集的均值、P50/P95、输出长度、速度比和两种峰值显存；JSON 保存共同样本键及三个测量契约 |
+| `summary.csv` / `summary.json` | 全部预定请求的覆盖与各方法已执行请求指标，含失败原因及 OOM 峰值 |
+| `requests.jsonl` | 三方法统一的逐题原始测量 |
+| `serialized/`、`interface_1x1/`、`interface_2x2/` | 各独立进程的 contract、selection、原始记录、预热与源读取记录 |
+| `size_trends.png` | 各方法随场大小变化的延迟及显存曲线 |
 
-优先发回三组 `contract.json`、`selection.json`、`summary.json`、`summary.csv` 和曲线图。逐题记录保留用于核对输出长度与失败原因。尚未在远程服务器上执行本测试，实际 GPU 时间/显存以服务器生成的文件为准。
+正文表列为：场大小、方法、完成数/总数、共同完成数、文本 tokens、M、首 token 延迟、
+总延迟、总峰值显存、扣除 Qwen 后的峰值。预处理、场编码和后续解码分项用于补充材料。
+自然 EOS 表结合平均输出长度解读；固定 32-token 表承担计算开销比较。
 
+本轮测量回答推理速度、显存和可处理范围问题。Direct Prefix、热图 VLM、代码执行的
+准确率基线独立开展。训练成本另按硬件阶段记录 GPU 型号、数量、GPU-hours 和峰值显存。

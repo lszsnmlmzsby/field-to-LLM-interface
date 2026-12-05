@@ -35,6 +35,11 @@ from tensor_compression.downstream.point_readout_data import (
 )
 
 
+def aspect_group(row):
+    h, w = row["grid_shape"]
+    return "tall" if h >= 2 * w else "wide" if w >= 2 * h else "compact"
+
+
 def select_requests(dataset, edges, per_bin, seed):
     """Stable, task/source round-robin selection, independent of predictions."""
     if not edges or edges != sorted(set(edges)) or min(edges) <= 0 or per_bin <= 0:
@@ -49,7 +54,7 @@ def select_requests(dataset, edges, per_bin, seed):
             continue
         state = dataset.states[row["state_ref"]]
         source = state.get("source_id", "single_source")
-        groups[size][(row["task_type"], source)].append(row)
+        groups[size][(row["task_type"], source, aspect_group(row))].append(row)
     selected, strata = [], []
     for i, upper in enumerate(edges):
         lower = 1 if i == 0 else edges[i - 1] + 1
@@ -78,6 +83,19 @@ def select_requests(dataset, edges, per_bin, seed):
                        dataset.states[last["state_ref"]].get("source_id", "single_source")]
             chosen[-1] = min(matched or candidates, key=lambda r: hashlib.sha256(
                 f"{seed}:{r['qa_id']}".encode()).hexdigest())
+        # Reserve aspect diversity when the requested quota can hold each class.
+        aspects = sorted({aspect_group(row) for row in all_rows})
+        if len(chosen) >= len(aspects):
+            for aspect in aspects:
+                if any(aspect_group(row) == aspect for row in chosen):
+                    continue
+                counts = Counter(aspect_group(row) for row in chosen)
+                replace = next((j for j, row in enumerate(chosen)
+                                if counts[aspect_group(row)] > 1 and (math.prod(row["grid_shape"]) != largest or
+                                    sum(math.prod(r["grid_shape"]) == largest for r in chosen) > 1)), None)
+                if replace is not None:
+                    candidates = [row for row in all_rows if aspect_group(row) == aspect]
+                    chosen[replace] = min(candidates, key=lambda r: hashlib.sha256(f"{seed}:{r['qa_id']}".encode()).hexdigest())
         for row in chosen:
             selected.append({"bin": label, "qa_id": row["qa_id"], "state_ref": row["state_ref"],
                              "shape": row["grid_shape"], "task": row["task_type"]})
@@ -85,12 +103,14 @@ def select_requests(dataset, edges, per_bin, seed):
                        "largest_available_cells": largest,
                        "available_questions": available, "selected_questions": len(chosen),
                        "tasks": dict(Counter(r["task_type"] for r in chosen)),
+                       "aspect_groups": dict(Counter(aspect_group(r) for r in chosen)),
+                       "shapes": dict(Counter("x".join(map(str, r["grid_shape"])) for r in chosen)),
                        "sources": dict(Counter(dataset.states[r["state_ref"]].get("source_id", "single_source")
                                                for r in chosen))})
     if not selected:
         raise ValueError("No existing QA fits the requested size bins")
     return {"dataset": dataset.identity, "selection_seed": seed,
-            "selection": "task/source round-robin, SHA256 order; reserve largest existing grid per bin; timing subset only",
+            "selection": "task/source/aspect round-robin, SHA256 order; reserve largest grid and aspect diversity; timing subset only",
             "excluded_above_largest_bin": excluded, "strata": strata, "requests": selected}
 
 
@@ -162,12 +182,14 @@ def sync(device):
         torch.cuda.synchronize(device)
 
 
-def memory_stats(device, initial=0):
+def memory_stats(device, initial=0, qwen_resident=None):
     if device.type != "cuda":
-        return {"peak_allocated_gib": None, "incremental_peak_gib": None, "peak_reserved_gib": None}
+        return {"peak_allocated_gib": None, "incremental_peak_gib": None,
+                "peak_above_qwen_gib": None, "peak_reserved_gib": None}
     peak = torch.cuda.max_memory_allocated(device)
     return {"peak_allocated_gib": peak / 2**30,
             "incremental_peak_gib": max(0, peak - initial) / 2**30,
+            "peak_above_qwen_gib": (peak - qwen_resident) / 2**30 if qwen_resident is not None else None,
             "peak_reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30}
 
 
@@ -209,9 +231,12 @@ def timed_decode(llm, tokenizer, prompt, device, dtype, budget, fixed=False):
 
 @torch.inference_mode()
 def measure_request(request, raw_fields, llm, sidecar, tokenizer, device, dtype,
-                    config, method, decode_mode, fixed_tokens):
+                    config, method, decode_mode, fixed_tokens, qwen_resident=None):
     if sidecar is not None:
         sidecar.clear()
+        for module in sidecar.modules():
+            if hasattr(module, "_position_axes_cache"):
+                module._position_axes_cache = None
     sync(device)
     initial = torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
     if device.type == "cuda":
@@ -223,6 +248,7 @@ def measure_request(request, raw_fields, llm, sidecar, tokenizer, device, dtype,
               "bin": request["bin"], "shape": record["grid_shape"], "task": record["task_type"],
               "cells": math.prod(record["grid_shape"]), "max_new_tokens": budget,
               "status": "running", "memory_tokens": 0, "prompt_tokens": None,
+              "qwen_resident_gib": qwen_resident / 2**30 if qwen_resident is not None else None,
               "resident_allocated_gib": initial / 2**30 if device.type == "cuda" else None}
     try:
         z, _ = raw_fields.normalize(raw)
@@ -232,7 +258,8 @@ def measure_request(request, raw_fields, llm, sidecar, tokenizer, device, dtype,
         else:
             prompt = trainer.encode_prompt(record, tokenizer, int(config["training"]["max_prompt_tokens"]))
         prepared = time.perf_counter()
-        result.update(prompt_tokens=len(prompt), preprocessing_ms=(normalized - started) * 1000,
+        result.update(prompt_tokens=len(prompt), normalization_ms=(normalized - started) * 1000,
+                      preprocessing_ms=(prepared - started) * 1000,
                       prompt_preparation_ms=(prepared - normalized) * 1000)
         context = getattr(llm.config, "max_position_embeddings", None)
         if context is None:
@@ -243,23 +270,28 @@ def measure_request(request, raw_fields, llm, sidecar, tokenizer, device, dtype,
             if method == "interface":
                 with trainer.core.autocast_context(device, dtype):
                     sidecar.bind(z[None, None].to(device), mode="correct")
+                    projection_dtype = dtype if device.type == "cuda" else next(sidecar.parameters()).dtype
+                    for bridge in sidecar.bridges:
+                        bridge.project_memory(projection_dtype, device)
                 bh, bw = config["memory"].get("block_shape", [1, 1])
                 h, w = record["grid_shape"]
                 result["memory_tokens"] = math.ceil(h / bh) * math.ceil(w / bw)
             sync(device)
             encoded = time.perf_counter()
-            result["field_to_memory_ms"] = (encoded - prepared) * 1000
+            result["field_to_memory_ms"] = (encoded - prepared) * 1000 if method == "interface" else 0.0
             decoded = timed_decode(llm, tokenizer, prompt, device, dtype, budget, fixed=decode_mode == "fixed")
             result.update(decoded)
             result["ttft_ms"] = (encoded - started) * 1000 + decoded["prefill_first_token_ms"]
             result["status"] = ("fixed_length" if decode_mode == "fixed" else
                                 "complete" if decoded["terminated"] else "length_limit")
+    except trainer.TokenBudgetError as exc:
+        result.update(status="prompt_limit_exceeded", prompt_tokens=exc.prompt_tokens, prompt_limit=exc.prompt_limit)
     except torch.cuda.OutOfMemoryError:
         result["status"] = "oom"
     finally:
         sync(device)
         result["request_ms"] = (time.perf_counter() - started) * 1000
-        result.update(memory_stats(device, initial))
+        result.update(memory_stats(device, initial, qwen_resident))
         if sidecar is not None:
             sidecar.clear()
     if result["status"] == "oom":
@@ -289,19 +321,20 @@ def summarize(rows, strata):
         seconds = sum(r["request_ms"] for r in items) / 1000
         row = {"method": method, "decode_mode": mode, "bin": size,
                "attempts": len(items), "unique_questions": len({r["qa_id"] for r in items}),
+               "completed": len(completed), "completion_rate": len(completed) / len(items),
                "statuses": dict(Counter(r["status"] for r in items)),
                "completed_requests_per_active_second": len(completed) / seconds if seconds else None,
                "serial_generated_tokens_per_active_second": sum(r.get("generated_tokens", 0) for r in items) / seconds if seconds else None,
                "completed_answer_p50_ms": percentile([r["request_ms"] for r in completed], .5),
                "completed_answer_p95_ms": percentile([r["request_ms"] for r in completed], .95)}
-        for key in ("request_ms", "ttft_ms", "preprocessing_ms", "prompt_preparation_ms", "field_to_memory_ms",
+        for key in ("request_ms", "ttft_ms", "normalization_ms", "preprocessing_ms", "prompt_preparation_ms", "field_to_memory_ms",
                     "prefill_first_token_ms", "decode_after_first_ms", "generated_tokens", "prompt_tokens", "memory_tokens", "cells"):
             values = [r[key] for r in executed if r.get(key) is not None]
             row[key + "_mean"] = sum(values) / len(values) if values else None
             if key in ("request_ms", "ttft_ms"):
                 row[key + "_p50"] = percentile(values, .5)
                 row[key + "_p95"] = percentile(values, .95)
-        for key in ("peak_allocated_gib", "incremental_peak_gib", "peak_reserved_gib"):
+        for key in ("peak_allocated_gib", "peak_above_qwen_gib", "qwen_resident_gib", "incremental_peak_gib", "peak_reserved_gib"):
             values = [r[key] for r in executed if r.get(key) is not None]
             row[key] = max(values) if values else None
         failed_peaks = [r["peak_allocated_gib"] for r in items if r["status"] == "oom"
@@ -342,6 +375,116 @@ def save_summary(output, rows, plan):
     return summary
 
 
+def common_comparison(rows, methods, strata):
+    """All speed ratios use the SAME intersection across every compared method."""
+    tables = []
+    for mode in sorted({row["decode_mode"] for row in rows}):
+        for stratum in strata:
+            grouped = {method: {(r["qa_id"], r["repeat"]): r for r in rows
+                       if r["method"] == method and r["decode_mode"] == mode and r["bin"] == stratum["bin"]}
+                       for method in methods}
+            planned = [set(group) for group in grouped.values()]
+            if any(keys != planned[0] for keys in planned[1:]):
+                raise ValueError("Methods must attempt the identical planned requests and repeats")
+            eligible = [{key for key, row in group.items() if row["status"] in ("complete", "fixed_length")}
+                        for group in grouped.values()]
+            common = sorted(set.intersection(*eligible))
+            for method, group in grouped.items():
+                measured = [group[key] for key in common]
+                entry = {"bin": stratum["bin"], "decode_mode": mode, "method": method,
+                         "completed": len(eligible[methods.index(method)]), "total": len(group),
+                         "common_completed": len(common),
+                         "common_qa_repeats": [[key[0], key[1]] for key in common],
+                         "statuses": dict(Counter(row["status"] for row in group.values()))}
+                entry["cells_mean"] = sum(math.prod(row["shape"]) for row in measured) / len(measured) if measured else None
+                for key in ("prompt_tokens", "memory_tokens", "generated_tokens", "ttft_ms", "request_ms",
+                            "preprocessing_ms", "field_to_memory_ms", "decode_after_first_ms"):
+                    values = [row[key] for row in measured]
+                    entry[key + "_mean"] = sum(values) / len(values) if values else None
+                    if key in ("ttft_ms", "request_ms"):
+                        entry[key + "_p50"] = percentile(values, .5)
+                        entry[key + "_p95"] = percentile(values, .95)
+                for key in ("peak_allocated_gib", "peak_above_qwen_gib"):
+                    values = [row[key] for row in measured if row.get(key) is not None]
+                    entry[key] = max(values) if values else None
+                entry["serialized_over_method_time"] = (sum(grouped["serialized"][key]["request_ms"] for key in common)
+                                                         / sum(row["request_ms"] for row in measured)) if common else None
+                tables.append(entry)
+    return tables
+
+
+def merge_comparison(output, directories):
+    """Validate measurement conditions before producing a three-method table."""
+    contracts = [json.loads((path / "contract.json").read_text(encoding="utf-8")) for path in directories]
+    plans = [json.loads((path / "selection.json").read_text(encoding="utf-8")) for path in directories]
+    first = contracts[0]
+    if contracts[0]["checkpoint"]["sha256"] != contracts[1]["checkpoint"]["sha256"]:
+        raise ValueError("The 1x1 checkpoint changed between measurement processes")
+    for contract, block in zip(contracts[1:], (1, 2)):
+        if contract["config"]["memory"].get("block_shape", [1, 1]) != [block, block]:
+            raise ValueError("Mislabeled interface block shape")
+    for contract, plan in zip(contracts, plans):
+        if contract.get("status") != "complete" or plan != plans[0]:
+            raise ValueError("Three-method comparison requires complete runs with identical selection")
+        for key in ("schema", "script_sha256", "code_commit", "dataset", "split", "batch_size", "model_dtype", "gpu",
+                    "gpu_uuid", "gpu_total_gib", "attention_backend", "torch", "transformers", "cuda_runtime",
+                    "timer", "field_reuse", "memory_definition", "execution_settings"):
+            if contract[key] != first[key]:
+                raise ValueError(f"Comparison condition differs: {key}")
+        for key in ("model_asset", "llm_config", "text_encoding", "tokenizer_sha256", "eos_token_id", "pad_token_id"):
+            if contract["model_identity"][key] != first["model_identity"][key]:
+                raise ValueError(f"Comparison model identity differs: {key}")
+    methods = ["serialized", "interface_1x1", "interface_2x2"]
+    rows = []
+    for path, method in zip(directories, methods):
+        with (path / "requests.jsonl").open(encoding="utf-8") as handle:
+            incoming = [json.loads(line) for line in handle]
+        expected = "serialized" if method == "serialized" else "interface"
+        expected_keys = {(r["qa_id"], repeat, mode) for r in plans[0]["requests"]
+                         for repeat in range(first["execution_settings"]["repeats"])
+                         for mode in first["execution_settings"]["decode_modes"]}
+        keys = [(r["qa_id"], r["repeat"], r["decode_mode"]) for r in incoming]
+        if len(keys) != len(set(keys)) or set(keys) != expected_keys or any(r["method"] != expected for r in incoming):
+            raise ValueError("Incomplete, duplicated or mislabeled measurement records")
+        selection = {row["qa_id"]: row for row in plans[0]["requests"]}
+        for row in incoming:
+            chosen = selection[row["qa_id"]]
+            if row["bin"] != chosen["bin"] or row["shape"] != chosen["shape"]:
+                raise ValueError("Measurement shape/bin differs from the selected request")
+            if row["decode_mode"] == "fixed" and row["status"] == "fixed_length" and row["generated_tokens"] != first["execution_settings"]["fixed_tokens"]:
+                raise ValueError("Fixed decoding did not generate the agreed token budget")
+        rows.extend({**r, "method": method} for r in incoming)
+    with (output / "requests.jsonl").open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+    save_summary(output, rows, plans[0])
+    table = common_comparison(rows, methods, plans[0]["strata"])
+    write_json(output / "comparison.json", {"population": "intersection of completed qa_id/repeat across all three methods per bin/mode",
+               "groups": table, "measurement_contracts": contracts})
+    with (output / "comparison.csv").open("w", encoding="utf-8", newline="") as handle:
+        columns = [key for key in table[0] if key != "common_qa_repeats"]
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(table)
+    lines = ["# 推理开销：三方法共同完成的样本", "",
+             "完成数/总数覆盖全部预定请求（含重复）；延迟和显存取三方法共同完成集。完整覆盖及失败峰值见 summary.csv。", ""]
+    def display(value):
+        return "—" if value is None else f"{value:.3f}"
+    for mode in ("fixed", "natural"):
+        lines += [f"## {mode}", "", "| 场大小 | 方法 | 完成数/总数 | 共同完成 | 文本 tokens | M | 首 token ms | 总延迟 ms | 总峰值 GiB | 扣除 Qwen 后 GiB |",
+                  "|---|---|---|---|---|---|---|---|---|---|"]
+        for row in table:
+            if row["decode_mode"] == mode:
+                values = [row["bin"], row["method"], f"{row['completed']}/{row['total']}", str(row["common_completed"])]
+                values += [display(row[key]) for key in ("prompt_tokens_mean", "memory_tokens_mean", "ttft_ms_mean", "request_ms_mean",
+                                                        "peak_allocated_gib", "peak_above_qwen_gib")]
+                lines.append("| " + " | ".join(values) + " |")
+        lines.append("")
+    (output / "comparison.md").write_text("\n".join(lines), encoding="utf-8")
+    save_plot(output, {"groups": [{**row, "completed_answer_p50_ms": row["request_ms_p50"]} for row in table],
+                       "population": "three-method common completed requests"})
+
+
 def command_output(command):
     try:
         return subprocess.check_output(command, cwd=ROOT, text=True, stderr=subprocess.STDOUT, timeout=15).strip()
@@ -367,7 +510,7 @@ def save_plot(output, summary):
     for i, mode in enumerate(modes):
         for j, (metric, label) in enumerate(columns):
             ax = axes[i, j]
-            for method in ("serialized", "interface"):
+            for method in sorted({g["method"] for g in summary["groups"]}):
                 groups = sorted((g for g in summary["groups"] if g["method"] == method and
                     g["decode_mode"] == mode and g.get(metric) is not None and g.get("cells_mean") is not None),
                     key=lambda g: g["cells_mean"])
@@ -378,7 +521,7 @@ def save_plot(output, summary):
             ax.grid(alpha=.25)
             if ax.lines:
                 ax.legend()
-    fig.suptitle("Single-GPU batch=1; missing settings and failure counts: summary.csv")
+    fig.suptitle("Single-GPU batch=1; " + summary.get("population", "per-method executed requests; coverage: summary.csv"))
     fig.tight_layout()
     fig.savefig(output / "size_trends.png", dpi=160)
     plt.close(fig)
@@ -387,6 +530,9 @@ def save_plot(output, summary):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", required=True, help="Existing run containing resolved_config.json")
+    parser.add_argument("--compare-run-dir", help="2x2 run to compare with --run-dir (1x1), using three isolated processes")
+    parser.add_argument("--compare-checkpoint-name", choices=("best.pt", "last.pt"),
+                        help="Second checkpoint name; defaults to --checkpoint-name")
     parser.add_argument("--checkpoint-name", default="best.pt", choices=("best.pt", "last.pt"))
     parser.add_argument("--training-status", required=True, choices=("completed", "in_progress"),
                         help="Status of the source training run, independent of checkpoint step")
@@ -401,7 +547,7 @@ def parse_args():
     parser.add_argument("--warmup", type=int, default=2, help="Per method/decode mode/size bin")
     parser.add_argument("--seed", type=int, default=20261028)
     parser.add_argument("--methods", nargs="+", choices=("serialized", "interface"), default=["serialized", "interface"])
-    parser.add_argument("--decode-modes", nargs="+", choices=("natural", "fixed"), default=["natural", "fixed"])
+    parser.add_argument("--decode-modes", nargs="+", choices=("natural", "fixed"), default=["fixed", "natural"])
     parser.add_argument("--fixed-tokens", type=int, default=32)
     parser.add_argument("--audit-only", action="store_true", help="Audit checkpoint/data and write selection; no model/GPU needed")
     cli = parser.parse_args()
@@ -414,8 +560,58 @@ def parse_args():
     return cli
 
 
+def run_comparison(cli):
+    runs = [resolve_path(cli.run_dir), resolve_path(cli.compare_run_dir)]
+    output = resolve_path(cli.output_dir)
+    if output.exists() or any(output == run or run in output.parents for run in runs):
+        raise ValueError("Use a new comparison directory outside both training runs")
+    configs = [json.loads((run / "resolved_config.json").read_text(encoding="utf-8")) for run in runs]
+    for block, config in zip((1, 2), configs):
+        if config["memory"].get("block_shape", [1, 1]) != [block, block]:
+            raise ValueError("Comparison requires --run-dir 1x1 and --compare-run-dir 2x2")
+    for section, key in (("model", "torch_dtype"), ("evaluation", "max_new_tokens"),
+                         ("evaluation", "use_cache"), ("training", "max_prompt_tokens")):
+        if configs[0][section].get(key) != configs[1][section].get(key):
+            raise ValueError(f"Comparison settings differ: {section}.{key}")
+    checkpoints = [cli.checkpoint_name, cli.compare_checkpoint_name or cli.checkpoint_name]
+    for run, name in zip(runs, checkpoints):
+        if not (run / name).is_file():
+            raise FileNotFoundError(run / name)
+    output.mkdir(parents=True)
+    directories = []
+    for label, run, checkpoint, method in (("serialized", runs[0], checkpoints[0], "serialized"),
+            ("interface_1x1", runs[0], checkpoints[0], "interface"),
+            ("interface_2x2", runs[1], checkpoints[1], "interface")):
+        destination = output / label
+        directories.append(destination)
+        command = [sys.executable, "-u", str(Path(__file__).resolve()), "--run-dir", str(run),
+                   "--checkpoint-name", checkpoint, "--training-status", cli.training_status,
+                   "--output-dir", str(destination), "--methods", method, "--split", cli.split,
+                   "--per-bin", str(cli.per_bin), "--repeats", str(cli.repeats), "--warmup", str(cli.warmup),
+                   "--fixed-tokens", str(cli.fixed_tokens), "--seed", str(cli.seed),
+                   "--area-edges", *map(str, cli.area_edges), "--decode-modes", *cli.decode_modes]
+        for name in ("model_dir", "hdf5_path", "qa_dir"):
+            if getattr(cli, name):
+                command += ["--" + name.replace("_", "-"), getattr(cli, name)]
+        if cli.audit_only:
+            command.append("--audit-only")
+        print(f"comparison phase={label} checkpoint={run / checkpoint}", flush=True)
+        subprocess.run(command, cwd=ROOT, check=True)
+    if cli.audit_only:
+        plans = [json.loads((path / "selection.json").read_text(encoding="utf-8")) for path in directories]
+        if any(plan != plans[0] for plan in plans[1:]):
+            raise ValueError("Comparison selections differ")
+        write_json(output / "audit.json", {"status": "data_and_checkpoint_audit_only", "selection": plans[0]})
+    else:
+        merge_comparison(output, directories)
+        print(f"Three-method comparison: {output / 'comparison.md'}", flush=True)
+
+
 def main():
     cli = parse_args()
+    if cli.compare_run_dir:
+        run_comparison(cli)
+        return
     run, output = resolve_path(cli.run_dir), resolve_path(cli.output_dir)
     if output == run or run in output.parents:
         raise ValueError("Benchmark output must be outside the training run")
@@ -454,7 +650,7 @@ def main():
         write_json(output / "selection.json", plan)
         write_json(output / "source_read_audit.json", {"raw_states": source_reads, "source_to_QA_parity": "passed for every selected request",
                    "timing": "one-off HDF5 reads outside request latency; filesystem cache uncontrolled"})
-        contract = {"schema": "readout_efficiency_v1", "checkpoint": checkpoint_info, "config": config,
+        contract = {"schema": "readout_efficiency_v2", "checkpoint": checkpoint_info, "config": config,
                     "dataset": dataset.identity, "qa_dir": str(qa_dir), "split": cli.split,
                     "selection_sha256": json_hash(plan), "batch_size": 1, "cli": vars(cli),
                     "code_commit": command_output(["git", "rev-parse", "HEAD"]),
@@ -464,8 +660,15 @@ def main():
                     "exclusions": ["source disk IO (separately recorded)", "model/checkpoint loading", "warmup", "source/QA audit", "logging"],
                     "field_reuse": False, "text_KV_cache": "within each answer only",
                     "normalization": "exact dataset normalize_field including its integrity hashes",
-                    "field_memory_timing": "encoder + spatial adapter + scalar branch; lazy cross-attention K/V projections are included in prefill",
-                    "fixed_decode": "auxiliary workload: ignore EOS and emit exactly fixed-tokens, no answer/accuracy interpretation",
+                    "field_memory_timing": "transfer + field encoder + spatial adapter + numerical encoder + field-side K/V projections",
+                    "memory_definition": "total allocated peak; peak_above_qwen subtracts pre-interface Qwen-only resident allocation and includes interface parameters, field/text KV and activations; incremental subtracts request-start allocation",
+                    "execution_settings": {"decode_modes": cli.decode_modes, "fixed_tokens": cli.fixed_tokens,
+                        "natural_max_new_tokens": config["evaluation"]["max_new_tokens"],
+                        "prompt_limit": config["training"]["max_prompt_tokens"], "repeats": cli.repeats,
+                        "warmup": cli.warmup, "seed": cli.seed, "position_cache": "cleared before each request",
+                        "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
+                        "tokenizers_parallelism": os.environ.get("TOKENIZERS_PARALLELISM")},
+                    "fixed_decode": "primary compute comparison: ignore EOS and emit exactly fixed-tokens; natural EOS measured separately",
                     "accuracy_evaluation": False, "python": platform.python_version(), "torch": torch.__version__,
                     "cuda_runtime": torch.version.cuda, "platform": platform.platform()}
         write_json(output / "contract.json", contract)
@@ -480,15 +683,22 @@ def main():
         if args.torch_dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
             raise ValueError("Selected GPU does not support BF16")
         tokenizer = trainer.core.load_tokenizer(args)
+        loading_started = time.perf_counter()
         llm, dtype = trainer.core.load_llm_with_bounded_host_memory(args, device)
         llm.requires_grad_(False)
         trainer.core.set_frozen_llm_execution_mode(llm, checkpoint_training=False)
+        gc.collect()
+        sync(device)
+        qwen_resident = torch.cuda.memory_allocated(device)
+        model_loading_seconds = time.perf_counter() - loading_started
         identity = trainer.run_identity(config, dataset, llm, tokenizer)
         identity["model_asset"] = trainer.model_asset_identity(args.model_name_or_path, llm)
         trainer.validate_resume(snapshot, identity)
         import transformers
         contract.update(model_identity=identity, transformers=transformers.__version__, model_dtype=str(dtype),
+                        qwen_resident_gib=qwen_resident / 2**30, model_loading_seconds=model_loading_seconds,
                         gpu=torch.cuda.get_device_name(device), gpu_total_gib=torch.cuda.get_device_properties(device).total_memory / 2**30,
+                        gpu_uuid=str(getattr(torch.cuda.get_device_properties(device), "uuid", os.environ.get("CUDA_VISIBLE_DEVICES"))),
                         attention_backend=getattr(llm.config, "_attn_implementation", None),
                         visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
                         nvidia_smi_before=command_output(["nvidia-smi"]), status="running")
@@ -514,7 +724,7 @@ def main():
                         warm_index = 0
                         for warm in range(len(active) + cli.warmup):
                             result = measure_request(active[warm_index], raw_fields, llm, sidecar,
-                                tokenizer, device, dtype, config, method, mode, cli.fixed_tokens)
+                                tokenizer, device, dtype, config, method, mode, cli.fixed_tokens, qwen_resident)
                             warm_log.write(json.dumps({**result, "warmup": warm}, allow_nan=False) + "\n")
                             warm_log.flush()
                             if result["status"] in ("complete", "fixed_length", "length_limit"):
@@ -530,7 +740,7 @@ def main():
                             random.Random(cli.seed + repeat).shuffle(ordered)
                             for request in ordered:
                                 result = measure_request(request, raw_fields, llm, sidecar, tokenizer,
-                                    device, dtype, config, method, mode, cli.fixed_tokens)
+                                    device, dtype, config, method, mode, cli.fixed_tokens, qwen_resident)
                                 result["repeat"] = repeat
                                 results.append(result)
                                 handle.write(json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n")

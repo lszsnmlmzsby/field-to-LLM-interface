@@ -583,6 +583,10 @@ CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_point_readout.py \
 主比较使用任务等权正确率，并列出每类任务的整题正确率、数值单元正确率和有效输出率。
 验证集用于确定实验设置，测试集用于报告最终结果。
 
+推理开销另用[三方法统一测量入口](READOUT_EFFICIENCY_RUNBOOK.md)，同时比较文本序列化、
+最新 `1×1` 和 `2×2` checkpoint，保存逐题计时、总峰值显存、扣除 Qwen 后的峰值以及
+固定 32-token 和自然 EOS 两组结果。
+
 ## 6. 训练输入预处理与有界预取（2026-11-16）
 
 这次优化针对实际训练路径：旧版每个 rank 会加载完整 train JSON 对象，训练取每道题时
