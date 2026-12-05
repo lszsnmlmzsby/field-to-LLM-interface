@@ -35,6 +35,10 @@ fresh-server installer, verified PDEBench download and complete experiment comma
 generative questions with complete serialized field values and can compare saved
 interface predictions under the same scoring protocol. Console logs are compact
 by default; detailed JSONL records remain available.
+For the current 14-task experiment, see the [native Qwen baseline commands](MULTISOURCE_V2_RUNBOOK.md#51-原生-qwen-零样本基线).
+The baseline audits every complete matrix against the model's context and answer
+budget before loading weights, then reports paired task, source, shape and query
+difficulty metrics using the experiment's fixed evaluation split.
 
 The [multi-source readout runbook](MULTISOURCE_READOUT_RUNBOOK.md) extends this
 experiment with complete INS-Tracer and three pinned The Well sources (acoustic

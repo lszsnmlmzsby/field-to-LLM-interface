@@ -720,6 +720,7 @@ def test_training_resume_and_independent_test_evaluation(data_fixture, tmp_path,
     # Benchmark the same test questions on an untouched tiny Qwen and verify that
     # the baseline never constructs an encoder/adapter/bridge.
     from scripts import benchmark_point_readout as benchmark
+    monkeypatch.setattr(benchmark.AutoConfig, "from_pretrained", lambda *a, **k: copy.deepcopy(llm_config))
     def forbidden_sidecar(*args, **kwargs):
         raise AssertionError("Baseline must not construct a field sidecar")
     monkeypatch.setattr(trainer.core, "build_sidecar", forbidden_sidecar)
@@ -755,6 +756,21 @@ def test_training_resume_and_independent_test_evaluation(data_fixture, tmp_path,
     benchmark.main()
     assert (audit_output / "data_and_prompt_audit.json").exists()
     assert not (audit_output / "test_metrics.json").exists()
+    # Every overflow is reported before any model weights are loaded.
+    for audit_only in (True, False):
+        overflow_output = tmp_path / f"overflow_{audit_only}"
+        argv = baseline_args + ["--output-dir", str(overflow_output), "--max-prompt-tokens", "10"]
+        monkeypatch.setattr(sys, "argv", argv + (["--audit-only"] if audit_only else []))
+        if audit_only:
+            benchmark.main()
+        else:
+            with pytest.raises(ValueError, match="complete prompts exceed"):
+                benchmark.main()
+        report = json.loads((overflow_output / "data_and_prompt_audit.json").read_text())
+        assert report["over_limit_questions"] == report["questions"] == online["questions"]
+        assert not report["complete_split_fits"]
+        assert len(benchmark.read_jsonl(overflow_output / "prompt_lengths.jsonl")) == report["questions"]
+        assert not (overflow_output / "test_predictions.jsonl").exists()
 
 
 def test_epoch_budget_tail_and_signal_exit(data_fixture, tmp_path, monkeypatch):
@@ -826,13 +842,20 @@ def test_benchmark_pairing_rescores_answers_and_requires_complete_coverage(data_
     source, qa, _, _ = data_fixture
     dataset = PointReadoutDataset(qa, source, "val")
     try:
+        for index, state in enumerate(dataset.states.values()):
+            state["source_id"] = f"source_{index % 2}"
         perfect = [{"qa_id": row["qa_id"], "prediction": row["answer"], "terminated": True}
                    for row in dataset.records]
         correct = score_complete_predictions(dataset, perfect)
+        assert sum(group["questions"] for group in correct["by_output_length_bucket"].values()) == len(dataset)
         wrong = [{**p, "prediction": "garbage", "score": {"all_correct": True}} for p in perfect]
         incorrect = score_complete_predictions(dataset, wrong)
         paired = compare_metrics(incorrect, correct)
         assert paired["overall"]["interface_minus_baseline_pp"] == 100
+        assert all(group["interface_minus_baseline_pp"] == 100
+                   for group in paired["by_output_length_bucket"].values())
+        assert set(paired["by_source_id"]) == {"source_0", "source_1"}
+        assert sum(group["questions"] for group in paired["by_source_id"].values()) == len(dataset)
         assert paired["heldout_shapes"]["interface"] == 1
         assert paired["seen_shapes"]["by_task_type"]["single_point"]["interface_minus_baseline_pp"] == 100
         for predictions in (perfect[:-1], perfect + perfect[:1], [{**perfect[0], "qa_id": "alien"}]):
@@ -840,6 +863,35 @@ def test_benchmark_pairing_rescores_answers_and_requires_complete_coverage(data_
                 score_complete_predictions(dataset, predictions)
         with pytest.raises(ValueError, match="terminated"):
             score_complete_predictions(dataset, [{k: v for k, v in p.items() if k != "terminated"} for p in perfect])
+    finally:
+        dataset.close()
+
+
+def test_baseline_prompt_audit_reserves_answer_budget(data_fixture, tmp_path):
+    from scripts.benchmark_point_readout import audit_prompts
+    source, qa, _, _ = data_fixture
+    dataset = PointReadoutDataset(qa, source, "val")
+    try:
+        report = audit_prompts(dataset, CharacterTokenizer(), tmp_path, split="val",
+                               context_limit=100000, max_new_tokens=256)
+        assert report["max_prompt_tokens"] == 99744
+        assert report["complete_split_fits"]
+        # Exactly enough space for the longest prompt and the complete answer.
+        maximum = report["prompt_tokens_max"]
+        fits = audit_prompts(dataset, CharacterTokenizer(), tmp_path, split="val",
+                             context_limit=maximum + 256, max_new_tokens=256)
+        assert fits["complete_split_fits"]
+        exceeds = audit_prompts(dataset, CharacterTokenizer(), tmp_path, split="val",
+                                context_limit=maximum + 255, max_new_tokens=256,
+                                max_prompt_tokens=100000)
+        assert exceeds["over_limit_questions"] > 0
+        assert exceeds["max_prompt_tokens"] == maximum - 1
+        for groups in exceeds["coverage"].values():
+            assert sum(group["questions"] for group in groups.values()) == len(dataset)
+            assert sum(group["over_limit"] for group in groups.values()) == exceeds["over_limit_questions"]
+        with pytest.raises(ValueError, match="answer budget"):
+            audit_prompts(dataset, CharacterTokenizer(), tmp_path, split="val",
+                          context_limit=256, max_new_tokens=256)
     finally:
         dataset.close()
 

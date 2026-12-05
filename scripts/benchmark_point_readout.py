@@ -6,16 +6,19 @@ import json
 import os
 import sys
 import time
+from collections import defaultdict
 from pathlib import Path
 
 import torch
+from transformers import AutoConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 for path in (ROOT, ROOT / "src"):
     sys.path.insert(0, str(path))
 
 from scripts import train_point_readout as trainer
-from tensor_compression.downstream.point_readout import build_prompt, score_answer, summarize_evaluation
+from tensor_compression.downstream.point_readout import build_prompt, score_answer
+from tensor_compression.downstream.readout_evaluation import evaluation_annotations, summarize_readout_evaluation
 from tensor_compression.downstream.point_readout_data import (
     PointReadoutDataset, load_config, read_jsonl, resolve_path, source_path, write_json,
 )
@@ -49,7 +52,59 @@ def encode_serialized_prompt(record, field, tokenizer, max_prompt_tokens):
     return prompt
 
 
-def score_complete_predictions(dataset, predictions):
+def audit_prompts(dataset, tokenizer, output, *, split, context_limit, max_new_tokens, max_prompt_tokens=None):
+    """Scan the complete split and persist coverage before loading model weights."""
+    if context_limit <= max_new_tokens or max_new_tokens <= 0:
+        raise ValueError("Model context must reserve a positive answer budget")
+    prompt_limit = context_limit - max_new_tokens
+    if max_prompt_tokens is not None:
+        if max_prompt_tokens <= 0:
+            raise ValueError("Prompt limit must be positive")
+        prompt_limit = min(prompt_limit, max_prompt_tokens)
+    groups = {key: defaultdict(lambda: {"questions": 0, "over_limit": 0, "prompt_tokens_max": 0})
+              for key in ("task_type", "shape", "source_id")}
+    lengths = []
+    over_limit = 0
+    with (output / "prompt_lengths.jsonl").open("w", encoding="utf-8", newline="\n") as handle:
+        for index in range(len(dataset)):
+            row, field = dataset[index]
+            prompt = trainer.native_chat_ids(tokenizer, serialized_messages(row, field), generation_prompt=True)
+            if not prompt:
+                raise ValueError(f"Empty serialized prompt: {row['qa_id']}")
+            length = len(prompt)
+            exceeds = length > prompt_limit
+            entry = {"qa_id": row["qa_id"], "task_type": row["task_type"],
+                     "shape": "x".join(map(str, row["grid_shape"])),
+                     "source_id": dataset.states[row["state_ref"]].get("source_id", "unspecified"),
+                     "prompt_tokens": length, "over_limit": exceeds}
+            handle.write(json.dumps(entry, allow_nan=False) + "\n")
+            lengths.append(length)
+            over_limit += exceeds
+            for key, values in groups.items():
+                group = values[entry[key]]
+                group["questions"] += 1
+                group["over_limit"] += exceeds
+                group["prompt_tokens_max"] = max(group["prompt_tokens_max"], length)
+            if (index + 1) % 500 == 0:
+                print(f"prompt_audit questions={index + 1}/{len(dataset)} over_limit={over_limit}", flush=True)
+    if not lengths:
+        raise ValueError("Baseline requires a nonempty evaluation split")
+    audit = {"dataset": dataset.identity, "split": split, "questions": len(lengths),
+             "prompt_tokens_min": min(lengths), "prompt_tokens_max": max(lengths),
+             "prompt_tokens_mean": sum(lengths) / len(lengths),
+             "model_context_tokens": context_limit, "max_new_tokens": max_new_tokens,
+             "max_prompt_tokens": prompt_limit, "requested_max_prompt_tokens": max_prompt_tokens,
+             "over_limit_questions": over_limit, "within_limit_questions": len(lengths) - over_limit,
+             "complete_split_fits": over_limit == 0, "truncation": False,
+             "serialization": "complete row-major JSON, exact stored FP16->FP32 values",
+             "coverage": {f"by_{key}": dict(sorted(values.items())) for key, values in groups.items()}}
+    write_json(output / "data_and_prompt_audit.json", audit)
+    print(f"prompt_audit questions={len(lengths)} tokens_max={max(lengths)} "
+          f"limit={prompt_limit} over_limit={over_limit}", flush=True)
+    return audit
+
+
+def score_complete_predictions(dataset, predictions, block_shape=(1, 1)):
     allowed = {r["qa_id"] for r in dataset.records}
     by_id = {}
     for p in predictions:
@@ -64,11 +119,14 @@ def score_complete_predictions(dataset, predictions):
     scored = []
     for row in dataset.records:
         p = by_id[row["qa_id"]]
+        state = dataset.states[row["state_ref"]]
         scored.append({"qa_id": row["qa_id"], "task_type": row["task_type"],
                        "shape": "x".join(map(str, row["grid_shape"])),
-                       "field": dataset.states[row["state_ref"]]["field"],
+                       "field": state["field"], **evaluation_annotations(row, block_shape),
+                       **{key: state[key] for key in ("source_id", "family", "is_static", "is_constant", "roughness_bin")
+                          if key in state},
                        "score": score_answer(row, p["prediction"], terminated=p["terminated"])})
-    return summarize_evaluation(scored, dataset.metadata["train_shapes"])
+    return summarize_readout_evaluation(scored, dataset.metadata["train_shapes"])
 
 
 def compare_metrics(baseline, interface):
@@ -88,13 +146,13 @@ def compare_metrics(baseline, interface):
     return {"metric": "macro_task_answer_accuracy (per task: answer_accuracy)",
             "overall": pair(baseline, interface),
             **{key: shape_group(key) for key in ("seen_shapes", "heldout_shapes")},
-            "by_task_type": {task: pair(value, interface["by_task_type"][task])
-                             for task, value in baseline["by_task_type"].items()}}
+            **{key: {name: pair(value, interface[key][name]) for name, value in groups.items()}
+               for key, groups in baseline.items() if key.startswith("by_")}}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default=str(ROOT / "configs/field_to_llm_point_readout.yaml"))
+    parser.add_argument("--config", default=str(ROOT / "configs/field_to_llm_multisource_v2.yaml"))
     parser.add_argument("--profile", choices=("smoke", "pilot", "full"), required=True)
     parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--qa-dir")
@@ -104,14 +162,15 @@ def main():
                         help="Reference interface recipe for --compare-predictions; baseline stays unchanged")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--max-prompt-tokens", type=int, default=16384)
+    parser.add_argument("--max-prompt-tokens", type=int,
+                        help="Optional tighter prompt cap; default is model context minus answer budget")
     parser.add_argument("--compare-predictions", help="Interface predictions with a matching adjacent contract.json")
     parser.add_argument("--audit-only", action="store_true", help="Check data and tokenize all prompts without loading model weights")
     parser.add_argument("--verbose", action="store_true")
     cli = parser.parse_args()
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         parser.error("Use single-device python, not multi-rank torchrun")
-    if cli.max_prompt_tokens <= 0:
+    if cli.max_prompt_tokens is not None and cli.max_prompt_tokens <= 0:
         parser.error("--max-prompt-tokens must be positive")
     config = load_config(cli.config, cli.profile)
     if cli.block_shape is not None:
@@ -130,32 +189,32 @@ def main():
         if cli.compare_predictions:
             comparison_path = resolve_path(cli.compare_predictions)
             comparison_contract = json.loads((comparison_path.parent / "contract.json").read_text(encoding="utf-8"))
-            interface_metrics = score_complete_predictions(dataset, read_jsonl(comparison_path))
+            interface_metrics = score_complete_predictions(dataset, read_jsonl(comparison_path), config["memory"].get("block_shape", (1, 1)))
         args = trainer.model_args(config, cli.model_dir, checkpointing=False)
         trainer.core.apply_runtime_environment(args)
         trainer.core.seed_everything(args.seed)
         tokenizer = trainer.core.load_tokenizer(args)
-        lengths = []
-        for index in range(len(dataset)):
-            row, field = dataset[index]
-            lengths.append(len(encode_serialized_prompt(row, field, tokenizer, cli.max_prompt_tokens)))
-        audit = {"dataset": dataset.identity, "split": cli.split, "questions": len(dataset),
-                 "prompt_tokens_min": min(lengths), "prompt_tokens_max": max(lengths),
-                 "prompt_tokens_mean": sum(lengths) / len(lengths), "truncation": False,
-                 "serialization": "complete row-major JSON, exact stored FP16->FP32 values"}
-        write_json(output / "data_and_prompt_audit.json", audit)
-        print(f"prompt_audit questions={len(dataset)} tokens_min={min(lengths)} tokens_max={max(lengths)}", flush=True)
+        model_config = AutoConfig.from_pretrained(args.model_name_or_path, cache_dir=args.cache_dir,
+                                                 trust_remote_code=bool(args.trust_remote_code))
+        context_limit = getattr(model_config, "max_position_embeddings", None)
+        if not isinstance(context_limit, int) or context_limit <= 0:
+            raise ValueError("Model config must declare a positive max_position_embeddings")
+        audit = audit_prompts(dataset, tokenizer, output, split=cli.split, context_limit=context_limit,
+                              max_new_tokens=config["evaluation"]["max_new_tokens"],
+                              max_prompt_tokens=cli.max_prompt_tokens)
         if cli.audit_only:
             return
+        if not audit["complete_split_fits"]:
+            raise ValueError(f"{audit['over_limit_questions']} complete prompts exceed the context budget. "
+                             f"See {output / 'data_and_prompt_audit.json'}; no questions were dropped or truncated.")
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if cli.device == "auto" else torch.device(cli.device)
         if device.type == "cuda" and config["model"]["torch_dtype"] == "bfloat16" and not torch.cuda.is_bf16_supported():
             raise ValueError("Selected GPU does not support BF16")
         llm, dtype = trainer.core.load_llm_with_bounded_host_memory(args, device)
         llm.requires_grad_(False)
         llm.eval()
-        context_limit = getattr(llm.config, "max_position_embeddings", None)
-        if context_limit and max(lengths) + config["evaluation"]["max_new_tokens"] > context_limit:
-            raise ValueError("Full matrix plus answer exceeds model context; truncation is forbidden")
+        if llm.config.max_position_embeddings != context_limit:
+            raise ValueError("Loaded model context differs from the audited model config")
         # No field encoder, adapter or bridge is ever constructed/attached here.
         identity = trainer.run_identity(config, dataset, llm, tokenizer)
         identity["model_asset"] = trainer.model_asset_identity(args.model_name_or_path, llm, verbose=cli.verbose)
@@ -163,7 +222,7 @@ def main():
             raise ValueError("Interface contract differs in dataset/model/tokenizer/recipe; comparison refused")
         contract = {"baseline": BASELINE, "reference_interface_identity": identity, **audit,
                     "decoding": "full-vocabulary greedy", "stop_token_ids": trainer.generation_stop_ids(llm, tokenizer),
-                    "max_prompt_tokens": cli.max_prompt_tokens, "max_new_tokens": config["evaluation"]["max_new_tokens"],
+                    "max_prompt_tokens": audit["max_prompt_tokens"], "max_new_tokens": config["evaluation"]["max_new_tokens"],
                     "use_cache": config["evaluation"].get("use_cache", True),
                     "scoring": dataset.metadata["scoring"], "trainable_parameters": 0}
         if interface_metrics is not None:
@@ -177,7 +236,7 @@ def main():
         with (output / f"{cli.split}_predictions.jsonl").open("w", encoding="utf-8", newline="\n") as handle:
             for index in range(len(dataset)):
                 row, field = dataset[index]
-                prompt = encode_serialized_prompt(row, field, tokenizer, cli.max_prompt_tokens)
+                prompt = encode_serialized_prompt(row, field, tokenizer, audit["max_prompt_tokens"])
                 generated = trainer.generate_from_prompt(llm, tokenizer, prompt, device, dtype,
                     max_new_tokens=config["evaluation"]["max_new_tokens"], use_cache=config["evaluation"].get("use_cache", True))
                 prediction = {"qa_id": row["qa_id"], "task_type": row["task_type"], "prompt_tokens": len(prompt),
@@ -191,7 +250,7 @@ def main():
                     print(f"baseline questions={index + 1}/{len(dataset)}", flush=True)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
-        metrics = score_complete_predictions(dataset, predictions)
+        metrics = score_complete_predictions(dataset, predictions, config["memory"].get("block_shape", (1, 1)))
         metrics.update(elapsed_seconds=time.perf_counter() - start,
                        peak_allocated_gib=torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else None,
                        generated_tokens=sum(p["generated_tokens"] for p in predictions), **audit)

@@ -534,6 +534,55 @@ python scripts/score_point_readout.py \
   --output "$RUN/test_best/test_rescored.json"
 ```
 
+### 5.1 原生 Qwen 零样本基线
+
+基线衡量 Qwen2.5-14B-Instruct 直接读取科学场数值、理解问题并生成答案的能力。
+使用原始权重，将完整标准化场按行序列化为 JSON 矩阵，与原问题一起送入 Qwen 原生
+聊天模板。每道题独立生成，采用全词表贪心解码。输入数值保持实验场的存储精度；
+问题、划分、答案预算、EOS 和容差评分与场接口实验一致。基线的可训练参数为零。
+
+先读取模型配置和 tokenizer，统计完整 test 的输入长度。默认输入上限为模型
+`max_position_embeddings` 减去配置中的 `max_new_tokens`，可用 `--max-prompt-tokens`
+进一步限制。下面的 `RUN` 指向已有的 `1×1` 实验目录：
+
+```bash
+RUN="$FIELD_TO_LLM_RUNS_DIR/multisource_v2_3gpu_b48_full_1x1"
+BASELINE="$FIELD_TO_LLM_RUNS_DIR/qwen_native_full_test"
+python scripts/benchmark_point_readout.py \
+  --config "$RUN/resolved_config.json" --profile full --split test \
+  --model-dir "$FIELD_TO_LLM_MODEL_DIR" \
+  --output-dir "${BASELINE}_audit" --audit-only
+```
+
+`data_and_prompt_audit.json` 给出完整覆盖情况及各任务、来源、形状的超限数量；
+`prompt_lengths.jsonl` 保存每道题的 token 数。`complete_split_fits=true` 表示全部
+输入连同答案预算都在配置的上下文范围内，显存占用由实际推理测量。
+若有超限，完整扫描仍会写出报告；正式生成在加载权重前停止，保留全部测试题。
+截断矩阵、筛选形状、改变数值精度或扩展位置编码会改变对照协议，需要另行确定。
+
+完整输入检查通过后，使用单 GPU 运行。对比文件使用上一节生成的场接口预测：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_point_readout.py \
+  --config "$RUN/resolved_config.json" --profile full --split test \
+  --model-dir "$FIELD_TO_LLM_MODEL_DIR" --device cuda \
+  --compare-predictions "$RUN/test_best/test_predictions.jsonl" \
+  --output-dir "$BASELINE"
+```
+
+省略 `--compare-predictions` 可独立评估原生 Qwen。每次运行使用新的输出目录。
+比较时校验双方的数据、模型、tokenizer 和实验配置身份，并对保存的预测重新评分。
+
+| 输出 | 内容 |
+| --- | --- |
+| `baseline_contract.json` | 模型与数据身份、序列化方式、解码及评分配置 |
+| `test_predictions.jsonl` | 每题生成文本、终止状态、输入长度与评分 |
+| `test_metrics.json` | 总体、14 类任务、来源、形状和查询难度分组指标，以及运行耗时和峰值显存 |
+| `comparison.json` | 场接口与原生 Qwen 的正确率及百分点差值 |
+
+主比较使用任务等权正确率，并列出每类任务的整题正确率、数值单元正确率和有效输出率。
+验证集用于确定实验设置，测试集用于报告最终结果。
+
 ## 6. 训练输入预处理与有界预取（2026-11-16）
 
 这次优化针对实际训练路径：旧版每个 rank 会加载完整 train JSON 对象，训练取每道题时
