@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import torch
@@ -23,7 +24,53 @@ from tensor_compression.downstream.point_readout_data import (
     PointReadoutDataset, load_config, read_jsonl, resolve_path, source_path, write_json,
 )
 
-BASELINE = "frozen_qwen_full_serialized_field_v1"
+BASELINE = "frozen_qwen_full_serialized_field_v2"
+
+
+def prediction_status(prediction):
+    """Legacy interface files encode completion with the explicit EOS flag."""
+    if not isinstance(prediction.get("prediction"), str) or type(prediction.get("terminated")) is not bool:
+        raise ValueError("Paired predictions need text and an explicit boolean terminated flag")
+    status = prediction.get("status", "complete" if prediction["terminated"] else "length_limit")
+    if status not in {"complete", "length_limit", "context_exceeded", "prompt_limit_exceeded", "oom"}:
+        raise ValueError(f"Unknown prediction status: {status}")
+    if (status == "complete") != prediction["terminated"]:
+        raise ValueError("Prediction status disagrees with terminated flag")
+    return status
+
+
+def score_prediction(record, prediction):
+    status = prediction_status(prediction)
+    if status == "complete":
+        return score_answer(record, prediction["prediction"], terminated=True)
+    score = score_answer(record, "", terminated=False)
+    if status != "length_limit":
+        score["error"] = status
+    return score
+
+
+def generate_prediction(row, field, llm, tokenizer, device, dtype, audit, *, use_cache):
+    """Resource failures belong to the question and do not abort later requests."""
+    prompt = trainer.native_chat_ids(tokenizer, serialized_messages(row, field), generation_prompt=True)
+    if not prompt:
+        raise ValueError(f"Empty serialized prompt: {row['qa_id']}")
+    result = {"prompt_tokens": len(prompt), "prediction": "", "terminated": False,
+              "generated_tokens": 0, "stop_token_id": None}
+    if len(prompt) + audit["max_new_tokens"] > audit["model_context_tokens"]:
+        return {**result, "status": "context_exceeded", "context_limit": audit["model_context_tokens"]}
+    if len(prompt) > audit["max_prompt_tokens"]:
+        return {**result, "status": "prompt_limit_exceeded", "prompt_limit": audit["max_prompt_tokens"]}
+    try:
+        generated = trainer.generate_from_prompt(llm, tokenizer, prompt, device, dtype,
+            max_new_tokens=audit["max_new_tokens"], use_cache=use_cache)
+        return {**result, **generated, "status": "complete" if generated["terminated"] else "length_limit"}
+    except torch.cuda.OutOfMemoryError as exc:
+        result.update(status="oom", failure_reason=str(exc), generated_tokens=None)
+    # Leave the exception handler before collecting traceback-held KV/activation tensors.
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return result
 
 
 def serialized_messages(record, field):
@@ -104,29 +151,51 @@ def audit_prompts(dataset, tokenizer, output, *, split, context_limit, max_new_t
     return audit
 
 
-def score_complete_predictions(dataset, predictions, block_shape=(1, 1)):
+def score_complete_predictions(dataset, predictions, block_shape=(1, 1), *, qa_ids=None):
     allowed = {r["qa_id"] for r in dataset.records}
     by_id = {}
     for p in predictions:
         key = p["qa_id"]
         if key not in allowed or key in by_id:
             raise ValueError("Unknown or duplicate prediction ID in paired benchmark")
-        if not isinstance(p.get("prediction"), str) or type(p.get("terminated")) is not bool:
-            raise ValueError("Paired predictions need text and an explicit boolean terminated flag")
+        prediction_status(p)
         by_id[key] = p
     if set(by_id) != allowed:
         raise ValueError("Paired benchmark requires predictions for every question of the selected split")
+    selected = allowed if qa_ids is None else set(qa_ids)
+    if not selected <= allowed:
+        raise ValueError("Scoring subset contains unknown question IDs")
+    if not selected:
+        return None
     scored = []
     for row in dataset.records:
+        if row["qa_id"] not in selected:
+            continue
         p = by_id[row["qa_id"]]
+        status = prediction_status(p)
+        score = score_prediction(row, p)
         state = dataset.states[row["state_ref"]]
         scored.append({"qa_id": row["qa_id"], "task_type": row["task_type"],
                        "shape": "x".join(map(str, row["grid_shape"])),
                        "field": state["field"], **evaluation_annotations(row, block_shape),
                        **{key: state[key] for key in ("source_id", "family", "is_static", "is_constant", "roughness_bin")
                           if key in state},
-                       "score": score_answer(row, p["prediction"], terminated=p["terminated"])})
-    return summarize_readout_evaluation(scored, dataset.metadata["train_shapes"])
+                       "status": status, "score": score})
+    metrics = summarize_readout_evaluation(scored, dataset.metadata["train_shapes"])
+    def coverage(rows):
+        counts = dict(Counter(r["status"] for r in rows))
+        completed = counts.get("complete", 0)
+        return {"total": len(rows), "completed": completed, "completion_rate": completed / len(rows),
+                "status_counts": counts}
+    execution = coverage(scored)
+    for key in ("task_type", "shape", "source_id"):
+        groups = defaultdict(list)
+        for row in scored:
+            groups[row.get(key, "unspecified")].append(row)
+        execution[f"by_{key}"] = {name: coverage(rows) for name, rows in sorted(groups.items())}
+    metrics.update(execution=execution, accuracy_population="full_split" if qa_ids is None else "explicit_qa_ids",
+                   failure_policy="all non-complete requests count as incorrect; completion is EOS, independent of answer validity")
+    return metrics
 
 
 def compare_metrics(baseline, interface):
@@ -136,6 +205,7 @@ def compare_metrics(baseline, interface):
         key = "macro_task_answer_accuracy" if "macro_task_answer_accuracy" in left else "answer_accuracy"
         return {"questions": left["questions"], "baseline": left[key], "interface": right[key],
                 "interface_minus_baseline_pp": 100 * (right[key] - left[key]),
+                "baseline_answer_accuracy": left["answer_accuracy"], "interface_answer_accuracy": right["answer_accuracy"],
                 "baseline_unit_accuracy": left["unit_accuracy"], "interface_unit_accuracy": right["unit_accuracy"]}
     def shape_group(key):
         result = pair(baseline[key], interface[key])
@@ -148,6 +218,24 @@ def compare_metrics(baseline, interface):
             **{key: shape_group(key) for key in ("seen_shapes", "heldout_shapes")},
             **{key: {name: pair(value, interface[key][name]) for name, value in groups.items()}
                for key, groups in baseline.items() if key.startswith("by_")}}
+
+
+def compare_predictions(dataset, baseline, interface, block_shape=(1, 1)):
+    baseline_metrics = score_complete_predictions(dataset, baseline, block_shape)
+    interface_metrics = score_complete_predictions(dataset, interface, block_shape)
+    completed = [{p["qa_id"] for p in predictions if prediction_status(p) == "complete"}
+                 for predictions in (baseline, interface)]
+    common = sorted(completed[0] & completed[1])
+    left = score_complete_predictions(dataset, baseline, block_shape, qa_ids=common)
+    right = score_complete_predictions(dataset, interface, block_shape, qa_ids=common)
+    return {**compare_metrics(baseline_metrics, interface_metrics),
+            "population": "full selected split; failures count as incorrect",
+            "baseline_execution": baseline_metrics["execution"], "interface_execution": interface_metrics["execution"],
+            "common_completed": {"questions": len(common), "total_questions": len(dataset),
+                "coverage": len(common) / len(dataset), "qa_ids": common,
+                "selection": "both methods reached EOS; includes malformed and incorrect answers",
+                "baseline_metrics": left, "interface_metrics": right,
+                "comparison": compare_metrics(left, right) if common else None}}
 
 
 def main():
@@ -189,7 +277,8 @@ def main():
         if cli.compare_predictions:
             comparison_path = resolve_path(cli.compare_predictions)
             comparison_contract = json.loads((comparison_path.parent / "contract.json").read_text(encoding="utf-8"))
-            interface_metrics = score_complete_predictions(dataset, read_jsonl(comparison_path), config["memory"].get("block_shape", (1, 1)))
+            interface_predictions = read_jsonl(comparison_path)
+            interface_metrics = score_complete_predictions(dataset, interface_predictions, config["memory"].get("block_shape", (1, 1)))
         args = trainer.model_args(config, cli.model_dir, checkpointing=False)
         trainer.core.apply_runtime_environment(args)
         trainer.core.seed_everything(args.seed)
@@ -204,9 +293,6 @@ def main():
                               max_prompt_tokens=cli.max_prompt_tokens)
         if cli.audit_only:
             return
-        if not audit["complete_split_fits"]:
-            raise ValueError(f"{audit['over_limit_questions']} complete prompts exceed the context budget. "
-                             f"See {output / 'data_and_prompt_audit.json'}; no questions were dropped or truncated.")
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if cli.device == "auto" else torch.device(cli.device)
         if device.type == "cuda" and config["model"]["torch_dtype"] == "bfloat16" and not torch.cuda.is_bf16_supported():
             raise ValueError("Selected GPU does not support BF16")
@@ -224,6 +310,9 @@ def main():
                     "decoding": "full-vocabulary greedy", "stop_token_ids": trainer.generation_stop_ids(llm, tokenizer),
                     "max_prompt_tokens": audit["max_prompt_tokens"], "max_new_tokens": config["evaluation"]["max_new_tokens"],
                     "use_cache": config["evaluation"].get("use_cache", True),
+                    "failure_policy": "continue after per-question context/prompt overflow or CUDA OOM; all non-complete requests count as incorrect",
+                    "completion_definition": "generation reached EOS, independent of answer validity or correctness",
+                    "comparison_population": "full split and separate intersection of EOS-completed qa_ids",
                     "scoring": dataset.metadata["scoring"], "trainable_parameters": 0}
         if interface_metrics is not None:
             contract["comparison_predictions_sha256"] = trainer.core.sha256_file(comparison_path)
@@ -236,15 +325,15 @@ def main():
         with (output / f"{cli.split}_predictions.jsonl").open("w", encoding="utf-8", newline="\n") as handle:
             for index in range(len(dataset)):
                 row, field = dataset[index]
-                prompt = encode_serialized_prompt(row, field, tokenizer, audit["max_prompt_tokens"])
-                generated = trainer.generate_from_prompt(llm, tokenizer, prompt, device, dtype,
-                    max_new_tokens=config["evaluation"]["max_new_tokens"], use_cache=config["evaluation"].get("use_cache", True))
-                prediction = {"qa_id": row["qa_id"], "task_type": row["task_type"], "prompt_tokens": len(prompt),
+                generated = generate_prediction(row, field, llm, tokenizer, device, dtype, audit,
+                                                use_cache=config["evaluation"].get("use_cache", True))
+                prediction = {"qa_id": row["qa_id"], "task_type": row["task_type"],
                               "shape": "x".join(map(str, row["grid_shape"])),
                               "field": dataset.states[row["state_ref"]]["field"], **generated,
-                              "score": score_answer(row, generated["prediction"], terminated=generated["terminated"])}
+                              "score": score_prediction(row, generated)}
                 predictions.append(prediction)
                 handle.write(json.dumps(prediction, allow_nan=False) + "\n")
+                handle.flush()
                 interval = 100 if cli.verbose else 500
                 if (index + 1) % interval == 0:
                     print(f"baseline questions={index + 1}/{len(dataset)}", flush=True)
@@ -253,12 +342,16 @@ def main():
         metrics = score_complete_predictions(dataset, predictions, config["memory"].get("block_shape", (1, 1)))
         metrics.update(elapsed_seconds=time.perf_counter() - start,
                        peak_allocated_gib=torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else None,
-                       generated_tokens=sum(p["generated_tokens"] for p in predictions), **audit)
+                       generated_tokens=sum(p["generated_tokens"] or 0 for p in predictions), **audit)
         write_json(output / f"{cli.split}_metrics.json", metrics)
         trainer.print_metric_summary("baseline", metrics)
+        print(f"baseline completed={metrics['execution']['completed']}/{len(dataset)} "
+              f"full_split_accuracy={metrics['answer_accuracy']:.4f} "
+              f"statuses={metrics['execution']['status_counts']}", flush=True)
         if interface_metrics is not None:
-            comparison = compare_metrics(metrics, interface_metrics)
+            comparison = compare_predictions(dataset, predictions, interface_predictions, config["memory"].get("block_shape", (1, 1)))
             write_json(output / "comparison.json", comparison)
+            print(f"common_completed={comparison['common_completed']['questions']}/{len(dataset)}", flush=True)
             trainer.print_metric_summary("interface", interface_metrics)
             for name in ("overall", "seen_shapes", "heldout_shapes"):
                 if comparison[name] is not None:

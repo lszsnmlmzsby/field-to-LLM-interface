@@ -756,7 +756,7 @@ def test_training_resume_and_independent_test_evaluation(data_fixture, tmp_path,
     benchmark.main()
     assert (audit_output / "data_and_prompt_audit.json").exists()
     assert not (audit_output / "test_metrics.json").exists()
-    # Every overflow is reported before any model weights are loaded.
+    # Audit keeps every overflow; evaluation emits a failed row for every question.
     for audit_only in (True, False):
         overflow_output = tmp_path / f"overflow_{audit_only}"
         argv = baseline_args + ["--output-dir", str(overflow_output), "--max-prompt-tokens", "10"]
@@ -764,13 +764,22 @@ def test_training_resume_and_independent_test_evaluation(data_fixture, tmp_path,
         if audit_only:
             benchmark.main()
         else:
-            with pytest.raises(ValueError, match="complete prompts exceed"):
-                benchmark.main()
+            monkeypatch.setattr(trainer.core, "load_llm_with_bounded_host_memory", load_model)
+            benchmark.main()
         report = json.loads((overflow_output / "data_and_prompt_audit.json").read_text())
         assert report["over_limit_questions"] == report["questions"] == online["questions"]
         assert not report["complete_split_fits"]
         assert len(benchmark.read_jsonl(overflow_output / "prompt_lengths.jsonl")) == report["questions"]
-        assert not (overflow_output / "test_predictions.jsonl").exists()
+        if audit_only:
+            assert not (overflow_output / "test_predictions.jsonl").exists()
+        else:
+            rows = benchmark.read_jsonl(overflow_output / "test_predictions.jsonl")
+            assert len(rows) == report["questions"]
+            assert all(row["status"] == "prompt_limit_exceeded" for row in rows)
+            metrics = json.loads((overflow_output / "test_metrics.json").read_text())
+            assert metrics["answer_accuracy"] == metrics["execution"]["completion_rate"] == 0
+            paired = json.loads((overflow_output / "comparison.json").read_text())
+            assert paired["common_completed"]["comparison"] is None
 
 
 def test_epoch_budget_tail_and_signal_exit(data_fixture, tmp_path, monkeypatch):
@@ -894,6 +903,122 @@ def test_baseline_prompt_audit_reserves_answer_budget(data_fixture, tmp_path):
                           context_limit=256, max_new_tokens=256)
     finally:
         dataset.close()
+
+
+def test_baseline_mixed_failures_keep_full_denominator_and_unbiased_common_set(data_fixture):
+    from scripts.benchmark_point_readout import compare_predictions, score_complete_predictions
+    source, qa, _, _ = data_fixture
+    dataset = PointReadoutDataset(qa, source, "val")
+    try:
+        baseline = [{"qa_id": row["qa_id"], "prediction": row["answer"], "terminated": True}
+                    for row in dataset.records]
+        interface = copy.deepcopy(baseline)
+        for index, status in enumerate(("context_exceeded", "oom", "length_limit")):
+            # Even a perfect-looking answer in a failed request must count as wrong.
+            baseline[index].update(status=status, terminated=False)
+        baseline[3]["prediction"] = "invalid JSON"
+        interface[4].update(status="oom", terminated=False)
+        metrics = score_complete_predictions(dataset, baseline)
+        assert metrics["questions"] == len(dataset)
+        assert metrics["answer_accuracy"] == pytest.approx((len(dataset) - 4) / len(dataset))
+        assert metrics["execution"]["completed"] == len(dataset) - 3
+        assert metrics["execution"]["completion_rate"] == pytest.approx((len(dataset) - 3) / len(dataset))
+        assert metrics["errors"]["context_exceeded"] == metrics["errors"]["oom"] == 1
+        assert sum(group["total"] for group in metrics["execution"]["by_task_type"].values()) == len(dataset)
+        result = compare_predictions(dataset, baseline, interface)
+        common = result["common_completed"]
+        assert common["questions"] == len(dataset) - 4
+        assert baseline[3]["qa_id"] in common["qa_ids"]  # Invalid answers are not selection criteria.
+        assert common["baseline_metrics"]["answer_accuracy"] == pytest.approx((len(dataset) - 5) / (len(dataset) - 4))
+        assert common["interface_metrics"]["answer_accuracy"] == 1
+        assert result["overall"]["baseline_answer_accuracy"] == metrics["answer_accuracy"]
+        with pytest.raises(ValueError, match="every question"):
+            compare_predictions(dataset, baseline, interface[:-1])
+        with pytest.raises(ValueError, match="status"):
+            score_complete_predictions(dataset, [{**baseline[0], "terminated": True}, *baseline[1:]])
+        failed = [{**p, "status": "oom", "terminated": False} for p in baseline]
+        empty = compare_predictions(dataset, failed, interface)["common_completed"]
+        assert empty["questions"] == 0 and empty["qa_ids"] == []
+        assert empty["baseline_metrics"] is empty["comparison"] is None
+    finally:
+        dataset.close()
+
+
+def test_baseline_request_continues_after_context_overflow_and_oom(z, monkeypatch):
+    from scripts import benchmark_point_readout as benchmark
+    row = make_record("state", z, "single_point", {"points": [[1, 1]]})
+    tokenizer = CharacterTokenizer()
+    length = len(benchmark.encode_serialized_prompt(row, z, tokenizer, 100000))
+    audit = {"model_context_tokens": length + 8, "max_new_tokens": 8, "max_prompt_tokens": length}
+    calls, collected, emptied = [], [], []
+    def generate(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise torch.cuda.OutOfMemoryError("injected request OOM")
+        return {"prediction": row["answer"], "terminated": True, "generated_tokens": 4}
+    monkeypatch.setattr(benchmark.trainer, "generate_from_prompt", generate)
+    monkeypatch.setattr(benchmark.gc, "collect", lambda: collected.append(True))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+    def run(settings):
+        return benchmark.generate_prediction(row, z, None, tokenizer, torch.device("cuda:0"),
+                                              torch.float32, settings, use_cache=True)
+    overflow = run({**audit, "model_context_tokens": length + 7})
+    assert overflow["status"] == "context_exceeded" and calls == []
+    oom = run(audit)
+    assert oom["status"] == "oom" and oom["generated_tokens"] is None
+    assert "injected" in oom["failure_reason"] and collected == emptied == [True]
+    succeeded = run(audit)
+    assert succeeded["status"] == "complete" and succeeded["prediction"] == row["answer"]
+    assert len(calls) == 2
+    def programming_error(*args, **kwargs):
+        raise RuntimeError("unexpected model error")
+    monkeypatch.setattr(benchmark.trainer, "generate_from_prompt", programming_error)
+    with pytest.raises(RuntimeError, match="unexpected model error"):
+        run(audit)
+
+
+def test_baseline_cli_mixed_overflow_oom_and_completed_answers(data_fixture, tmp_path, monkeypatch):
+    import yaml
+    from scripts import benchmark_point_readout as benchmark
+    source, qa, initial, _ = data_fixture
+    trainer, llm, _, tokenizer, config = tiny_components(initial)
+    config["evaluation"]["max_new_tokens"] = 8
+    config["training"]["max_target_tokens"] = 8
+    dataset = PointReadoutDataset(qa, source, "val")
+    try:
+        ids = [row["qa_id"] for row in dataset.records]
+        lengths = [len(benchmark.encode_serialized_prompt(row, field, tokenizer, 100000))
+                   for row, field in dataset]
+    finally:
+        dataset.close()
+    limit = sorted(lengths)[len(lengths) // 2]
+    llm.config.max_position_embeddings = limit + 8
+    config_path = tmp_path / "baseline.yaml"
+    config_path.write_text(yaml.safe_dump({"profiles": {"smoke": config}}), encoding="utf-8")
+    monkeypatch.setattr(trainer.core, "load_tokenizer", lambda args: tokenizer)
+    monkeypatch.setattr(benchmark.AutoConfig, "from_pretrained", lambda *a, **k: copy.deepcopy(llm.config))
+    monkeypatch.setattr(trainer.core, "load_llm_with_bounded_host_memory", lambda *a: (llm, torch.float32))
+    monkeypatch.setattr(trainer, "model_asset_identity", lambda *a, **k: {"fixture": "tiny model"})
+    calls = []
+    def generate(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise torch.cuda.OutOfMemoryError("injected request OOM")
+        return {"prediction": "malformed", "terminated": True, "generated_tokens": 2, "stop_token_id": 2}
+    monkeypatch.setattr(trainer, "generate_from_prompt", generate)
+    output = tmp_path / "results"
+    monkeypatch.setattr(sys, "argv", ["baseline", "--config", str(config_path), "--profile", "smoke",
+        "--split", "val", "--qa-dir", str(qa), "--hdf5-path", str(source), "--device", "cpu", "--output-dir", str(output)])
+    benchmark.main()
+    rows = benchmark.read_jsonl(output / "val_predictions.jsonl")
+    assert [row["qa_id"] for row in rows] == ids
+    metrics = json.loads((output / "val_metrics.json").read_text())
+    counts = metrics["execution"]["status_counts"]
+    assert counts["context_exceeded"] == sum(length > limit for length in lengths) > 0
+    assert counts["oom"] == 1 and counts["complete"] == len(calls) - 1 > 0
+    assert sum(counts.values()) == metrics["questions"] == len(ids)
+    assert metrics["answer_accuracy"] == 0
+    assert metrics["execution"]["completion_rate"] == pytest.approx(counts["complete"] / len(ids))
 
 
 def test_server_field_inspection_and_download_checksum(data_fixture, tmp_path):

@@ -557,10 +557,12 @@ python scripts/benchmark_point_readout.py \
 `data_and_prompt_audit.json` 给出完整覆盖情况及各任务、来源、形状的超限数量；
 `prompt_lengths.jsonl` 保存每道题的 token 数。`complete_split_fits=true` 表示全部
 输入连同答案预算都在配置的上下文范围内，显存占用由实际推理测量。
-若有超限，完整扫描仍会写出报告；正式生成在加载权重前停止，保留全部测试题。
-截断矩阵、筛选形状、改变数值精度或扩展位置编码会改变对照协议，需要另行确定。
+正式评测保留全部测试题：超上下文记录 `context_exceeded`，用户设置的更小输入上限
+记录 `prompt_limit_exceeded`，单题 CUDA OOM 记录 `oom` 并释放临时缓存后继续下一题。
+达到答案长度上限记录 `length_limit`。输入矩阵保持完整数值和精度。
 
-完整输入检查通过后，使用单 GPU 运行。对比文件使用上一节生成的场接口预测：
+使用单 GPU 完成整套评测。长度审计会自动执行，单独的 `--audit-only` 是可选检查。
+对比文件使用上一节生成的场接口预测：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_point_readout.py \
@@ -576,11 +578,20 @@ CUDA_VISIBLE_DEVICES=0 python scripts/benchmark_point_readout.py \
 | 输出 | 内容 |
 | --- | --- |
 | `baseline_contract.json` | 模型与数据身份、序列化方式、解码及评分配置 |
-| `test_predictions.jsonl` | 每题生成文本、终止状态、输入长度与评分 |
-| `test_metrics.json` | 总体、14 类任务、来源、形状和查询难度分组指标，以及运行耗时和峰值显存 |
-| `comparison.json` | 场接口与原生 Qwen 的正确率及百分点差值 |
+| `test_predictions.jsonl` | 全部题目的生成文本或失败记录、状态、输入长度与评分；逐题写入 |
+| `test_metrics.json` | 全测试集失败计错准确率、完成率、失败计数及任务/来源/形状等分组指标 |
+| `comparison.json` | 全测试集失败计错对比，以及 `common_completed` 中的共同完成样本、双方重新评分和百分点差值 |
 
-主比较使用任务等权正确率，并列出每类任务的整题正确率、数值单元正确率和有效输出率。
+`answer_accuracy` 使用全部测试题作为分母；超限、OOM 和未正常终止均计错。
+`macro_task_answer_accuracy` 是在同一全测试集上按任务等权的整题正确率。
+`execution.completion_rate` 是正常生成到 EOS 的题数除以全测试题数；格式错误及答错
+仍属于已完成请求。`execution.status_counts` 和各分组保留完成及失败原因。
+
+公平对比使用双方都生成到 EOS 的相同 qa_id 交集，格式错误及答错题保留在交集中，
+再对双方用同一评分规则重新计算准确率。`common_completed.qa_ids` 保存交集清单，
+`coverage` 保存其占全测试集的比例，空交集的比较指标为 null。该子集上的任务宏平均
+只对出现的任务计算，任务覆盖由分组题数呈现；它与全测试集指标分别报告。
+接口预测文件必须覆盖整套测试题，缺失记录会报错，不能静默视作资源失败。
 验证集用于确定实验设置，测试集用于报告最终结果。
 
 推理开销另用[三方法统一测量入口](READOUT_EFFICIENCY_RUNBOOK.md)，同时比较文本序列化、

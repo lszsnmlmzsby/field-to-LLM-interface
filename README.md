@@ -39,6 +39,9 @@ For the current 14-task experiment, see the [native Qwen baseline commands](MULT
 The baseline audits every complete matrix against the model's context and answer
 budget before loading weights, then reports paired task, source, shape and query
 difficulty metrics using the experiment's fixed evaluation split.
+Per-question context overflow and CUDA OOM are recorded while remaining questions
+continue. Accuracy reports retain the full split with failures counted as wrong,
+and separately compare identical questions completed by both methods.
 
 The [multi-source readout runbook](MULTISOURCE_READOUT_RUNBOOK.md) extends this
 experiment with complete INS-Tracer and three pinned The Well sources (acoustic
