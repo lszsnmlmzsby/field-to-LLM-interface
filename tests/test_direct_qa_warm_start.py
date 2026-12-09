@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import torch
 
-from scripts.train_tensor_llm_adapter import adapter_from_checkpoint, parse_args
-from scripts.train_tensor_patch_text_alignment import TensorPatchAlignmentAdapter
+from tensor_compression.workflows.prefix import adapter_from_checkpoint, parse_args
+from tensor_compression.workflows.alignment import TensorPatchAlignmentAdapter
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -31,8 +31,6 @@ def test_paper_direct_qa_config_resolves_to_prefix_warm_start(tmp_path: Path) ->
 
     assert args.adapter_architecture == "alignment_adapter"
     assert args.adapter_init_checkpoint == str(alignment_checkpoint)
-    assert args.stage2_warm_start_checkpoint is None
-    assert args.stage2b_resume_checkpoint is None
     assert args.question_conditioning is False
     assert args.structured_query_conditioning is False
     assert args.max_train_records == 138240
@@ -44,7 +42,6 @@ def test_paper_direct_qa_config_resolves_to_prefix_warm_start(tmp_path: Path) ->
     assert args.ranking_loss_weight == 0.1
     assert args.ranking_loss_negative == "no_latent"
     assert args.matched_group_loss_weight == 0.0
-    assert args.full_local_reader_training is False
 
 
 def test_direct_qa_machine_paths_override_portable_root(tmp_path: Path) -> None:

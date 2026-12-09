@@ -1,10 +1,11 @@
 """Chat isolation and input routing, without downloading Qwen weights."""
+
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from scripts import chat_point_readout as chat
+from tensor_compression.workflows import chat_point_readout as chat
 
 
 @pytest.mark.parametrize("response_format", ["json", "free"])
@@ -33,31 +34,57 @@ def test_histories_are_not_mutated_or_shared():
 @pytest.mark.parametrize("fails", [False, True])
 def test_memory_routing_and_cleanup(monkeypatch, mode, fails):
     events = []
+
     class Sidecar:
         def clear(self):
             events.append("clear")
+
         def bind(self, field, mode):
             events.append((mode, None if field is None else tuple(field.shape)))
+
     def generate(*args, **kwargs):
         if fails:
             raise RuntimeError("generation failed")
         return {"prediction": "[1.0]"}
+
     monkeypatch.setattr(chat.trainer, "native_chat_ids", lambda *a, **k: [1, 2])
     monkeypatch.setattr(chat.trainer, "generate_from_prompt", generate)
-    args = (SimpleNamespace(config=SimpleNamespace(max_position_embeddings=100)), Sidecar(), None,
-            [], torch.zeros(1, 2, 2), mode, torch.device("cpu"), torch.float32, 50, 10)
+    args = (
+        SimpleNamespace(config=SimpleNamespace(max_position_embeddings=100)),
+        Sidecar(),
+        None,
+        [],
+        torch.zeros(1, 2, 2),
+        mode,
+        torch.device("cpu"),
+        torch.float32,
+        50,
+        10,
+    )
     if fails:
         with pytest.raises(RuntimeError, match="generation failed"):
             chat.reply(*args)
     else:
         assert chat.reply(*args)["prediction"] == "[1.0]"
-    assert events == ["clear", ("correct", (1, 1, 2, 2)) if mode == "interface"
-                      else ("no_tensor", None), "clear"]
+    assert events == [
+        "clear",
+        ("correct", (1, 1, 2, 2)) if mode == "interface" else ("no_tensor", None),
+        "clear",
+    ]
 
 
 def test_context_overflow_refuses_silent_truncation(monkeypatch):
     monkeypatch.setattr(chat.trainer, "native_chat_ids", lambda *a, **k: [1] * 20)
     with pytest.raises(ValueError, match="/reset"):
-        chat.reply(SimpleNamespace(config=SimpleNamespace(max_position_embeddings=25)), None,
-                   None, [], torch.zeros(1, 2, 2), "baseline", torch.device("cpu"),
-                   torch.float32, 100, 10)
+        chat.reply(
+            SimpleNamespace(config=SimpleNamespace(max_position_embeddings=25)),
+            None,
+            None,
+            [],
+            torch.zeros(1, 2, 2),
+            "baseline",
+            torch.device("cpu"),
+            torch.float32,
+            100,
+            10,
+        )

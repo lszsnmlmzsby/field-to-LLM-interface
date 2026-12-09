@@ -23,7 +23,7 @@ def load_release_config(name: str) -> dict:
     return payload
 
 
-def test_stage1_release_recipe_keeps_encoder_trainable() -> None:
+def test_alignment_recipe_loads_the_frozen_pretrained_encoder() -> None:
     config = load_release_config("field_to_llm_stage1.yaml")
     alignment = config["patch_alignment"]
 
@@ -31,10 +31,11 @@ def test_stage1_release_recipe_keeps_encoder_trainable() -> None:
     assert alignment["train_records"] == 3_500_000
     assert alignment["batch_size"] == 64
     assert alignment["eval_batch_size"] == 64
-    assert alignment["encoder_source"] == "patch_ae_config"
-    assert alignment["train_patch_ae"] is True
-    assert alignment["freeze_patch_ae_after_pretrain"] is False
-    assert alignment["patch_ae_pretrain_epochs"] == 2
+    assert alignment["encoder_source"] == "checkpoint"
+    assert alignment["compressor_checkpoint"] == "${FIELD_TO_LLM_ENCODER_CHECKPOINT}"
+    assert alignment["train_patch_ae"] is False
+    assert alignment["freeze_patch_ae_after_pretrain"] is True
+    assert alignment["patch_ae_pretrain_epochs"] == 0
     assert alignment["text_decimal_places"] == 2
     assert alignment["query_tokens"] == 256
 
@@ -42,7 +43,6 @@ def test_stage1_release_recipe_keeps_encoder_trainable() -> None:
 def test_release_configs_expose_only_the_paper_interfaces() -> None:
     direct = load_release_config("field_to_llm_direct_qa.yaml")
     cross = load_release_config("field_to_llm_cross_attention.yaml")
-    benchmark = load_release_config("field_to_llm_benchmark.yaml")
 
     assert direct["adapter"]["architecture"] == "alignment_adapter"
     assert direct["adapter"]["question_conditioning"] is False
@@ -51,9 +51,9 @@ def test_release_configs_expose_only_the_paper_interfaces() -> None:
     assert cross["memory"]["freeze_spatial_backbone"] is True
     assert cross["memory"]["latent_channel_policy"] == "all"
     assert cross["cross_attention"]["layers_1based"] == [8, 20, 32]
-    assert cross["runtime"]["final_eval_reserve_minutes"] == 70
-    assert benchmark["benchmark"]["methods"] == ["serialized", "dense"]
-    assert benchmark["benchmark"]["max_records"] is None
+    assert cross["runtime"]["final_eval_reserve_minutes"] == 0
+    assert cross["runtime"]["max_wall_clock_hours"] == 0
+    assert cross["training"]["max_updates"] == 31938
 
 
 def test_direct_cross_scratch_config_has_no_upstream_model_initializer() -> None:

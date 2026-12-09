@@ -1,4 +1,5 @@
 """Real CPU/Gloo multi-process checks; these do not measure A800/Qwen14B readiness."""
+
 from __future__ import annotations
 
 import copy
@@ -16,25 +17,41 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from scripts import train_point_readout as trainer
-from scripts.readout_distributed import (ParallelContext, partition_batch, evaluation_indices, capture_rng,
-                                        restore_rng, length_balanced_partitions, merge_strided_lengths,
-                                        resume_execution_state)
+from tensor_compression.workflows import train_point_readout as trainer
+from tensor_compression.workflows.readout_distributed import (
+    ParallelContext,
+    partition_batch,
+    evaluation_indices,
+    capture_rng,
+    restore_rng,
+    length_balanced_partitions,
+    merge_strided_lengths,
+    resume_execution_state,
+)
 from test_point_readout import tiny_components, data_fixture
 from test_point_readout_performance import TinyDataset, sample_rows
 
 
-@pytest.mark.parametrize("requested,available,expected", [
-    ("auto", True, "cuda:0"), ("cuda", True, "cuda:0"),
-    ("cuda:1", True, "cuda:1"), ("auto", False, "cpu"), ("cpu", True, "cpu")])
+@pytest.mark.parametrize(
+    "requested,available,expected",
+    [
+        ("auto", True, "cuda:0"),
+        ("cuda", True, "cuda:0"),
+        ("cuda:1", True, "cuda:1"),
+        ("auto", False, "cpu"),
+        ("cpu", True, "cpu"),
+    ],
+)
 def test_standalone_device_initialization_resolves_cuda_index(monkeypatch, requested, available, expected):
     monkeypatch.setenv("WORLD_SIZE", "1")
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
     calls = []
+
     def set_device(device):
         assert device.index is not None
         calls.append(device)
+
     monkeypatch.setattr(torch.cuda, "set_device", set_device)
     context = ParallelContext.initialize(requested)
     assert str(context.device) == expected
@@ -82,20 +99,29 @@ def test_length_balancing_reduces_padding_and_straggler_cost():
     lengths = [800, 180, 200, 190] * 12
     old = [partition_batch(list(range(48)), rank, 3) for rank in range(3)]
     balanced = length_balanced_partitions(list(range(48)), lengths, 3)
+
     def cost(part):
-        return sum(len(part[i:i+4]) * max(lengths[j] for j in part[i:i+4])
-                   for i in range(0, len(part), 4))
-    assert sum(map(cost, balanced)) < .6 * sum(map(cost, old))
-    assert max(map(cost, balanced)) < .6 * max(map(cost, old))
+        return sum(
+            len(part[i : i + 4]) * max(lengths[j] for j in part[i : i + 4]) for i in range(0, len(part), 4)
+        )
+
+    assert sum(map(cost, balanced)) < 0.6 * sum(map(cost, old))
+    assert max(map(cost, balanced)) < 0.6 * max(map(cost, old))
     assert sorted(sum(length_balanced_partitions([0, 0, 1, 2], lengths, 3), [])) == [0, 0, 1, 2]
 
 
 def test_resume_execution_mapping_preserves_state_and_requires_explicit_migration():
     from types import SimpleNamespace
+
     rng = capture_rng(torch.device("cpu"))
     state = {**rng, "micro_batch_limit": 2, "adaptive_micro_batch_limits": [[12, 4, 2]]}
-    checkpoint = {"step": 123, "parallel_execution": {"world_size": 3},
-                  "rank_states": [state, state, state], "epoch": 1, "cursor": 17}
+    checkpoint = {
+        "step": 123,
+        "parallel_execution": {"world_size": 3},
+        "rank_states": [state, state, state],
+        "epoch": 1,
+        "cursor": 17,
+    }
     context = SimpleNamespace(world_size=1, rank=0, device=torch.device("cpu"))
     with pytest.raises(ValueError, match="allow-world-size-change"):
         resume_execution_state(checkpoint, context)
@@ -164,6 +190,7 @@ def test_oom_retries_entire_local_update_without_loss_or_partial_gradients(monke
     device, context = torch.device("cpu"), ParallelContext("cpu")
     dataset = [(dict(target=i), torch.tensor([float(i)])) for i in range(7)]
     inject = [True]
+
     def loss_fn(llm, module, tokenizer, records, fields, *args, **kwargs):
         module.calls.add_(1)
         random.random()
@@ -175,16 +202,19 @@ def test_oom_retries_entire_local_update_without_loss_or_partial_gradients(monke
             raise torch.cuda.OutOfMemoryError("injected, not a real GPU allocation")
         loss = (module.weight * fields).square().mean()
         return loss, {"answer_ce": float(loss.detach()), "reconstruction": 0.0}
+
     monkeypatch.setattr(trainer, "training_loss", loss_fn)
     rng = capture_rng(device)
     actual = ToySidecar()
-    values, cap, reports = trainer.backward_update(None, actual, None, dataset,
-        [list(range(7))], device, torch.float32, {}, context, 4)
+    values, cap, reports = trainer.backward_update(
+        None, actual, None, dataset, [list(range(7))], device, torch.float32, {}, context, 4
+    )
     actual_rng = capture_rng(device)
     restore_rng(rng, device)
     expected = ToySidecar()
-    reference, _, _ = trainer.backward_update(None, expected, None, dataset,
-        [list(range(7))], device, torch.float32, {}, context, 2)
+    reference, _, _ = trainer.backward_update(
+        None, expected, None, dataset, [list(range(7))], device, torch.float32, {}, context, 2
+    )
     assert cap == 2 and reports[0]["oom_retries"] == 1
     assert reports[0]["questions"] == 7 and reports[0]["micro_batch_sizes"] == [2, 2, 2, 1]
     torch.testing.assert_close(actual.weight.grad, expected.weight.grad, rtol=0, atol=0)
@@ -199,6 +229,7 @@ class FileCollectives:
     Three real processes exchange CPU tensors/objects at matching barriers. This
     exercises the trainer's protocol, NOT the production NCCL/Gloo transport.
     """
+
     def __init__(self, root, rank, world, barrier):
         self.root, self.rank, self.world, self.barrier = Path(root), rank, world, barrier
         self.sequence = 0
@@ -247,55 +278,115 @@ def _distributed_worker(rank, world, rendezvous, root, config_path, barrier=None
     for (row, _), extra in zip(examples, [0, 12, 1, 10, 2, 8, 3]):
         row["question"] += " extra words" * extra
     single = ParallelContext(device)
-    trainer.backward_update(llm, sidecar, tokenizer, examples, [list(range(7))], device,
-        torch.float32, config["training"], single, 7)
+    trainer.backward_update(
+        llm,
+        sidecar,
+        tokenizer,
+        examples,
+        [list(range(7))],
+        device,
+        torch.float32,
+        config["training"],
+        single,
+        7,
+    )
     reference = {name: p.grad.clone() for name, p in sidecar.named_parameters() if p.grad is not None}
     sidecar.clear()
-    reference_metrics = trainer.evaluate(llm, sidecar, tokenizer, TinyDataset(), device, torch.float32,
-                                        config, root / f"reference{rank}.jsonl")
+    reference_metrics = trainer.evaluate(
+        llm, sidecar, tokenizer, TinyDataset(), device, torch.float32, config, root / f"reference{rank}.jsonl"
+    )
     transport_patch = None
     if barrier is None:
-        dist.init_process_group("gloo", store=dist.FileStore(rendezvous, world), rank=rank, world_size=world,
-                                timeout=timedelta(seconds=180))
+        dist.init_process_group(
+            "gloo",
+            store=dist.FileStore(rendezvous, world),
+            rank=rank,
+            world_size=world,
+            timeout=timedelta(seconds=180),
+        )
     else:
         transport = FileCollectives(root, rank, world, barrier)
-        transport_patch = patch.multiple(dist, is_initialized=lambda: True, get_rank=lambda: rank,
-            get_world_size=lambda: world, all_reduce=transport.all_reduce,
-            all_gather_object=transport.all_gather_object, broadcast=transport.broadcast,
-            broadcast_object_list=transport.broadcast_object_list)
+        transport_patch = patch.multiple(
+            dist,
+            is_initialized=lambda: True,
+            get_rank=lambda: rank,
+            get_world_size=lambda: world,
+            all_reduce=transport.all_reduce,
+            all_gather_object=transport.all_gather_object,
+            broadcast=transport.broadcast,
+            broadcast_object_list=transport.broadcast_object_list,
+        )
         transport_patch.start()
     try:
         context = ParallelContext(device)
-        lengths = [len(p) + len(a) for p, a in
-                   (trainer.encode_training_record(row, tokenizer, config["training"]) for row, _ in examples)]
+        lengths = [
+            len(p) + len(a)
+            for p, a in (
+                trainer.encode_training_record(row, tokenizer, config["training"]) for row, _ in examples
+            )
+        ]
         merged = merge_strided_lengths(lengths[rank::world], len(lengths), context)
         assert list(merged) == lengths
         with pytest.raises(RuntimeError, match="Preflight length count mismatch"):
-            merge_strided_lengths(lengths[rank::world][:-1] if rank == 1 else lengths[rank::world],
-                                  len(lengths), context)
+            merge_strided_lengths(
+                lengths[rank::world][:-1] if rank == 1 else lengths[rank::world], len(lengths), context
+            )
         # Unequal local counts 3/2/2 and smaller chunks 2/1 must preserve the mean.
         _, llm, sidecar, tokenizer, config = tiny_components()
         config["evaluation"].update(max_new_tokens=3)
         config["runtime"].update(eval_batch_size=8, eval_parity_check_questions=32)
         context.synchronize_parameters(sidecar)
-        _, _, execution = trainer.backward_update(llm, sidecar, tokenizer, examples, [list(range(7))],
-            device, torch.float32, config["training"], context, 2)
+        _, _, execution = trainer.backward_update(
+            llm,
+            sidecar,
+            tokenizer,
+            examples,
+            [list(range(7))],
+            device,
+            torch.float32,
+            config["training"],
+            context,
+            2,
+        )
         assert [r["questions"] for r in execution] == [3, 2, 2]
         for name, p in sidecar.named_parameters():
             if name in reference:
                 torch.testing.assert_close(p.grad, reference[name], rtol=2e-4, atol=2e-6)
         # Different question ownership still gives the SAME globally weighted
         # gradient, including heterogeneous real prompt lengths.
-        _, _, execution = trainer.backward_update(llm, sidecar, tokenizer, examples, [list(range(7))],
-            device, torch.float32, config["training"], context, 2,
-            token_lengths=lengths, balance_by_length=True, micro_batch_token_budget=2048)
+        _, _, execution = trainer.backward_update(
+            llm,
+            sidecar,
+            tokenizer,
+            examples,
+            [list(range(7))],
+            device,
+            torch.float32,
+            config["training"],
+            context,
+            2,
+            token_lengths=lengths,
+            balance_by_length=True,
+            micro_batch_token_budget=2048,
+        )
         assert sum(r["questions"] for r in execution) == 7
         for name, p in sidecar.named_parameters():
             if name in reference:
                 torch.testing.assert_close(p.grad, reference[name], rtol=2e-4, atol=2e-6)
-        metrics = trainer.evaluate(llm, sidecar, tokenizer, TinyDataset(), device, torch.float32,
-            config, root / "distributed_predictions.jsonl", parallel=context)
-        assert (root / "distributed_predictions.jsonl").read_bytes() == (root / f"reference{rank}.jsonl").read_bytes()
+        metrics = trainer.evaluate(
+            llm,
+            sidecar,
+            tokenizer,
+            TinyDataset(),
+            device,
+            torch.float32,
+            config,
+            root / "distributed_predictions.jsonl",
+            parallel=context,
+        )
+        assert (root / "distributed_predictions.jsonl").read_bytes() == (
+            root / f"reference{rank}.jsonl"
+        ).read_bytes()
         for key in ("questions", "macro_task_answer_accuracy", "by_family", "seen_shapes", "heldout_shapes"):
             assert metrics[key] == reference_metrics[key]
         assert sum(m["questions"] for m in metrics["per_rank"]) == 4
@@ -311,31 +402,38 @@ def _distributed_worker(rank, world, rendezvous, root, config_path, barrier=None
         assert context.any(rank == 2)  # A stop request on any rank reaches everyone.
         with pytest.raises(RuntimeError, match="rank 1: injected failure"):
             context.check_errors("injected failure" if rank == 1 else None)
+
         def fail_writer():
             raise RuntimeError("injected writer failure")
+
         with pytest.raises(RuntimeError, match="injected writer failure"):
             context.main(fail_writer)
         # Only one rank OOMs/retries; peers must wait and still apply exactly
         # the complete seven-question gradient, with no extra optimizer step.
         toy = ToySidecar()
         oom_once = [rank == 1]
+
         def toy_loss(llm, module, tokenizer, records, fields, *args, **kwargs):
             if oom_once[0]:
                 oom_once[0] = False
                 raise torch.cuda.OutOfMemoryError("injected on one rank")
             loss = (module.weight * fields).square().mean()
             return loss, {"answer_ce": float(loss.detach()), "reconstruction": 0.0}
+
         toy_data = [({"target": i}, torch.tensor([float(i)])) for i in range(7)]
         with patch.object(trainer, "training_loss", toy_loss):
-            _, cap, retry_reports = trainer.backward_update(None, toy, None, toy_data,
-                [list(range(7))], device, torch.float32, {}, context, 2)
-        torch.testing.assert_close(toy.weight.grad, torch.tensor(2 * .7 * 13), rtol=1e-6, atol=1e-6)
+            _, cap, retry_reports = trainer.backward_update(
+                None, toy, None, toy_data, [list(range(7))], device, torch.float32, {}, context, 2
+            )
+        torch.testing.assert_close(toy.weight.grad, torch.tensor(2 * 0.7 * 13), rtol=1e-6, atol=1e-6)
         assert [r["oom_retries"] for r in retry_reports] == [0, 1, 0]
         assert cap == (1 if rank == 1 else 2)
 
         # Full CLI: actual tiny Qwen training, saving all ranks, strict resume.
         from transformers import Qwen2ForCausalLM
+
         llm_config = copy.deepcopy(llm.config)
+
         def load_model(args, target_device):
             torch.manual_seed(123)
             model = Qwen2ForCausalLM(copy.deepcopy(llm_config)).to(target_device)
@@ -343,25 +441,53 @@ def _distributed_worker(rank, world, rendezvous, root, config_path, barrier=None
             if args.llm_gradient_checkpointing:
                 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             return model, torch.float32
+
         def run(name, *options):
-            argv = ["train_point_readout.py", "--config", config_path, "--profile", "smoke",
-                    "--device", "cpu", "--output-dir", str(root / name), *options]
+            argv = [
+                "train_point_readout.py",
+                "--config",
+                config_path,
+                "--profile",
+                "smoke",
+                "--device",
+                "cpu",
+                "--output-dir",
+                str(root / name),
+                *options,
+            ]
             with patch.object(sys, "argv", argv):
                 trainer.main()
-        with patch.object(trainer.core, "load_tokenizer", lambda args: tokenizer), \
-             patch.object(trainer.core, "load_llm_with_bounded_host_memory", load_model):
+
+        with patch.object(trainer.core, "load_tokenizer", lambda args: tokenizer), patch.object(
+            trainer.core, "load_llm_with_bounded_host_memory", load_model
+        ):
             run("complete")
             run("interrupted", "--stop-after-updates", "1")
             previous_bytes = (root / "interrupted/last.pt").read_bytes()
             context.main(lambda: (root / "migration_source.pt").write_bytes(previous_bytes))
-            run("benchmark", "--resume", str(root / "interrupted/last.pt"),
-                "--benchmark-updates", "1", "--benchmark-warmup-updates", "0")
+            run(
+                "benchmark",
+                "--resume",
+                str(root / "interrupted/last.pt"),
+                "--benchmark-updates",
+                "1",
+                "--benchmark-warmup-updates",
+                "0",
+            )
             assert (root / "interrupted/last.pt").read_bytes() == previous_bytes
             benchmark = json.loads((root / "benchmark/execution_benchmark.json").read_text())
             assert benchmark["optimizer_updates"] == 0 and len(benchmark["results"]) == 3
             assert not (root / "benchmark/last.pt").exists()
-            run("interrupted", "--resume", str(root / "interrupted/last.pt"),
-                "--adaptive-micro-batch", "--eval-batch-size", "8", "--eval-parity-check-questions", "32")
+            run(
+                "interrupted",
+                "--resume",
+                str(root / "interrupted/last.pt"),
+                "--adaptive-micro-batch",
+                "--eval-batch-size",
+                "8",
+                "--eval-parity-check-questions",
+                "32",
+            )
         expected = torch.load(root / "complete/last.pt", weights_only=True)
         actual = torch.load(root / "interrupted/last.pt", weights_only=True)
         assert expected["step"] == actual["step"] == 2
@@ -399,8 +525,14 @@ def test_three_process_training_evaluation_and_exact_resume(data_fixture, tmp_pa
     _, _, _, _, config = tiny_components(config)
     config["data"].update(qa_dir=str(qa), hdf5_path=str(hdf5))
     config["model"]["gradient_checkpointing"] = True
-    config["training"].update(batch_size=7, gradient_accumulation_steps=2, max_updates=2,
-                              save_every_updates=1, eval_every_updates=2, log_interval=1)
+    config["training"].update(
+        batch_size=7,
+        gradient_accumulation_steps=2,
+        max_updates=2,
+        save_every_updates=1,
+        eval_every_updates=2,
+        log_interval=1,
+    )
     config["runtime"]["max_micro_batch_size"] = 2
     config["runtime"].update(length_balanced_batches=True, micro_batch_token_budget=4096)
     config["experiment_profile"] = "smoke"
@@ -409,7 +541,9 @@ def test_three_process_training_evaluation_and_exact_resume(data_fixture, tmp_pa
     # FileStore's native Windows file API does not handle percent-encoded URIs.
     rendezvous = str(tmp_path / "gloo_store")
     barrier = mp.get_context("spawn").Barrier(3) if transport == "file_test_double" else None
-    mp.spawn(_distributed_worker, args=(3, rendezvous, str(tmp_path), str(path), barrier), nprocs=3, join=True)
+    mp.spawn(
+        _distributed_worker, args=(3, rendezvous, str(tmp_path), str(path), barrier), nprocs=3, join=True
+    )
     assert all((tmp_path / f"rank{rank}.passed").is_file() for rank in range(3))
     if transport == "file_test_double":
         # Resume the ACTUAL three-process step-1 checkpoint using fewer processes.
@@ -418,7 +552,9 @@ def test_three_process_training_evaluation_and_exact_resume(data_fixture, tmp_pa
             destination = tmp_path / f"migration_{world}"
             destination.mkdir()
             barrier = mp.get_context("spawn").Barrier(world)
-            mp.spawn(_migration_worker, args=(world, str(tmp_path), str(path), barrier), nprocs=world, join=True)
+            mp.spawn(
+                _migration_worker, args=(world, str(tmp_path), str(path), barrier), nprocs=world, join=True
+            )
             migrated = torch.load(destination / "run/last.pt", weights_only=True)
             expected = torch.load(tmp_path / "complete/last.pt", weights_only=True)
             assert migrated["step"] == 2
@@ -433,7 +569,9 @@ def test_three_process_training_evaluation_and_exact_resume(data_fixture, tmp_pa
                 torch.testing.assert_close(value, migrated["sidecar"][name], rtol=2e-4, atol=3e-6)
             for key, state in expected["optimizer"]["state"].items():
                 for name, value in state.items():
-                    torch.testing.assert_close(value, migrated["optimizer"]["state"][key][name], rtol=2e-4, atol=3e-6)
+                    torch.testing.assert_close(
+                        value, migrated["optimizer"]["state"][key][name], rtol=2e-4, atol=3e-6
+                    )
             assert (tmp_path / "migration_source.pt").read_bytes() == source_bytes
 
 
@@ -445,6 +583,7 @@ def _migration_worker(rank, world, root, config_path, barrier):
     output = root / f"migration_{world}"
     _, example_llm, _, tokenizer, _ = tiny_components()
     from transformers import Qwen2ForCausalLM
+
     def load_model(args, device):
         torch.manual_seed(123)
         model = Qwen2ForCausalLM(copy.deepcopy(example_llm.config)).to(device)
@@ -452,28 +591,66 @@ def _migration_worker(rank, world, root, config_path, barrier):
         if args.llm_gradient_checkpointing:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         return model, torch.float32
+
     transport = FileCollectives(output, rank, world, barrier)
+
     def run(name, *options):
-        argv = ["train_point_readout.py", "--config", config_path, "--profile", "smoke", "--device", "cpu",
-                "--output-dir", str(output / name), "--resume", str(root / "migration_source.pt"), *options]
+        argv = [
+            "train_point_readout.py",
+            "--config",
+            config_path,
+            "--profile",
+            "smoke",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(output / name),
+            "--resume",
+            str(root / "migration_source.pt"),
+            *options,
+        ]
         with patch.object(sys, "argv", argv):
             trainer.main()
-    with patch.multiple(dist, is_initialized=lambda: True, get_rank=lambda: rank,
-            get_world_size=lambda: world, all_reduce=transport.all_reduce,
-            all_gather_object=transport.all_gather_object, broadcast=transport.broadcast,
-            broadcast_object_list=transport.broadcast_object_list), \
-         patch.object(trainer.core, "load_tokenizer", lambda args: tokenizer), \
-         patch.object(trainer.core, "load_llm_with_bounded_host_memory", load_model):
+
+    with patch.multiple(
+        dist,
+        is_initialized=lambda: True,
+        get_rank=lambda: rank,
+        get_world_size=lambda: world,
+        all_reduce=transport.all_reduce,
+        all_gather_object=transport.all_gather_object,
+        broadcast=transport.broadcast,
+        broadcast_object_list=transport.broadcast_object_list,
+    ), patch.object(trainer.core, "load_tokenizer", lambda args: tokenizer), patch.object(
+        trainer.core, "load_llm_with_bounded_host_memory", load_model
+    ):
         with pytest.raises((ValueError, RuntimeError), match="allow-world-size-change"):
             run("rejected")
         assert not (output / "rejected/resolved_config.json").exists()
-        run("benchmark", "--allow-world-size-change", "--benchmark-updates", "1", "--benchmark-warmup-updates", "0")
+        run(
+            "benchmark",
+            "--allow-world-size-change",
+            "--benchmark-updates",
+            "1",
+            "--benchmark-warmup-updates",
+            "0",
+        )
         assert not (output / "benchmark/last.pt").exists()
         run("run", "--allow-world-size-change", "--micro-batch-size", "1", "--eval-batch-size", "1")
         # Once saved on this world size, normal strict resume works without the flag.
-        argv = ["train_point_readout.py", "--config", str(output / "run/resolved_config.json"),
-                "--profile", "smoke", "--device", "cpu", "--resume", str(output / "run/last.pt"),
-                "--output-dir", str(output / "run")]
+        argv = [
+            "train_point_readout.py",
+            "--config",
+            str(output / "run/resolved_config.json"),
+            "--profile",
+            "smoke",
+            "--device",
+            "cpu",
+            "--resume",
+            str(output / "run/last.pt"),
+            "--output-dir",
+            str(output / "run"),
+        ]
         with patch.object(sys, "argv", argv):
             trainer.main()
         state = torch.load(output / "run/last.pt", weights_only=True)
@@ -481,15 +658,25 @@ def _migration_worker(rank, world, root, config_path, barrier):
 
 
 def test_token_report_reduction_keeps_global_maxima_and_overflows():
-    from scripts.readout_distributed import merge_token_reports
+    from tensor_compression.workflows.readout_distributed import merge_token_reports
+
     tokenizer = tiny_components()[3]
     records, _ = sample_rows()
     training = {"max_prompt_tokens": 10, "max_target_tokens": 96}
-    reports = [trainer.preflight_token_budgets(records[rank::3], tokenizer, training,
-               raise_on_overflow=False) for rank in range(3)]
+    reports = [
+        trainer.preflight_token_budgets(records[rank::3], tokenizer, training, raise_on_overflow=False)
+        for rank in range(3)
+    ]
     merged = merge_token_reports(reports)
     reference = trainer.preflight_token_budgets(records, tokenizer, training, raise_on_overflow=False)
-    for key in ("questions", "max_prompt_tokens_observed", "max_target_tokens_observed",
-                "overflow_questions", "prompt_overflow_count", "target_overflow_count", "status"):
+    for key in (
+        "questions",
+        "max_prompt_tokens_observed",
+        "max_target_tokens_observed",
+        "overflow_questions",
+        "prompt_overflow_count",
+        "target_overflow_count",
+        "status",
+    ):
         assert merged[key] == reference[key]
     assert {r["qa_id"] for r in merged["overflow_examples"]} == {r["qa_id"] for r in records}

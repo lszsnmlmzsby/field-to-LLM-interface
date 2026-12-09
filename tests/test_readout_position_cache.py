@@ -1,16 +1,24 @@
 """Deterministic local position-cache checks; no remote throughput claims."""
+
 import copy
 
 import pytest
 import torch
 
-from scripts import train_tensor_qwen_cross_attention as core
+from tensor_compression.workflows import mcq as core
 
 
 def backbone(block=(1, 1), dim=18):
-    return core.FullGridSpatialBackbone(latent_channels=3, latent_grid=(4, 4),
-        adapter_dim=dim, adapter_layers=1, adapter_heads=2, dropout=0,
-        dynamic_grid=True, block_shape=block)
+    return core.FullGridSpatialBackbone(
+        latent_channels=3,
+        latent_grid=(4, 4),
+        adapter_dim=dim,
+        adapter_layers=1,
+        adapter_heads=2,
+        dropout=0,
+        dynamic_grid=True,
+        block_shape=block,
+    )
 
 
 @pytest.mark.parametrize("block", [(1, 1), (2, 2), (1, 2), (2, 1)])
@@ -65,8 +73,9 @@ def test_cache_is_bounded_to_two_axes_and_absent_from_checkpoints():
 def test_forward_gradients_and_legacy_base_buffer_are_unchanged(block):
     model = backbone(block)
     reference = copy.deepcopy(model)
-    reference._dynamic_position_encoding = lambda grid, *, device, dtype: reference.position_encoding(grid).to(
-        device=device, dtype=dtype)
+    reference._dynamic_position_encoding = lambda grid, *, device, dtype: reference.position_encoding(
+        grid
+    ).to(device=device, dtype=dtype)
     x = torch.randn(2, 3, 9, 7, requires_grad=True)
     expected_x = x.detach().clone().requires_grad_()
     outputs = model.spatial_input_states(x)
@@ -95,8 +104,9 @@ def test_device_move_clears_axes_and_rebuilds_exact_cpu_formula_on_cuda():
     model._dynamic_position_encoding((9, 17), device="cpu", dtype=torch.float32)
     model.cuda()
     assert model._position_axes_cache is None
-    actual = model._dynamic_position_encoding((9, 17), device=model.latent_projection.weight.device,
-                                             dtype=torch.bfloat16)
+    actual = model._dynamic_position_encoding(
+        (9, 17), device=model.latent_projection.weight.device, dtype=torch.bfloat16
+    )
     torch.testing.assert_close(actual.cpu(), model.position_encoding((9, 17)).bfloat16(), rtol=0, atol=0)
     model.cpu()
     assert model._position_axes_cache is None

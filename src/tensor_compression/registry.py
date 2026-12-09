@@ -20,11 +20,8 @@ class Registry:
     def get(self, key: str) -> Callable:
         if key not in self._store:
             available = ", ".join(sorted(self._store)) or "<empty>"
-            raise KeyError(
-                f"{key!r} is not registered in {self.name}. Available: {available}."
-            )
+            raise KeyError(f"{key!r} is not registered in {self.name}. Available: {available}.")
         return self._store[key]
 
     def keys(self) -> list[str]:
         return sorted(self._store.keys())
-

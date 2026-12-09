@@ -1,4 +1,5 @@
 """Real HDF5 trajectory-disjoint datasets for standardized numerical generation."""
+
 from __future__ import annotations
 
 import copy
@@ -13,20 +14,34 @@ import torch
 
 from tensor_compression.downstream.patch_qa_contract import sha256_file
 from tensor_compression.downstream.point_readout import (
-    FORMAT, PROMPT_VERSION, TASKS, STAT_TASKS, LOCATION_TASKS, json_hash, make_record, normalize_field,
-    sample_spec, validate_record,
+    FORMAT,
+    PROMPT_VERSION,
+    TASKS,
+    STAT_TASKS,
+    LOCATION_TASKS,
+    json_hash,
+    make_record,
+    normalize_field,
+    sample_spec,
+    validate_record,
 )
 from tensor_compression.downstream.variable_shape import experiment_config, parse_shapes
 from tensor_compression.utils.pipeline_config import load_yaml_mapping
 from tensor_compression.downstream.random_readout_shapes import (
-    shape_pools, training_plan, evaluation_plan, fitting_tasks,
+    shape_pools,
+    training_plan,
+    evaluation_plan,
+    fitting_tasks,
 )
 
 
 def load_config(path, profile):
     # Use the JSON parser for saved recipes: YAML 1.1 may treat JSON's 5e-05 as text.
-    config = (json.loads(Path(path).read_text(encoding="utf-8"))
-              if Path(path).suffix.lower() == ".json" else load_yaml_mapping(path))
+    config = (
+        json.loads(Path(path).read_text(encoding="utf-8"))
+        if Path(path).suffix.lower() == ".json"
+        else load_yaml_mapping(path)
+    )
     if not isinstance(config, dict):
         raise ValueError("Configuration must be a mapping")
     # Reuse exactly the CLI-resolved recipe for resume, evaluation, baseline and chat.
@@ -45,15 +60,19 @@ def resolve_path(value) -> Path:
 def source_path(config, explicit=None):
     if config["data"].get("sources"):
         if explicit:
-            raise ValueError("Multi-source experiments use data.sources; --hdf5-path is for single-source runs")
+            raise ValueError(
+                "Multi-source experiments use data.sources; --hdf5-path is for single-source runs"
+            )
         return None
-    # New experiments opt out of the legacy PDEBENCH_HDF5 override explicitly.
+    # Multi-source datasets resolve their own source paths.
     variable = config["data"].get("hdf5_env", "PDEBENCH_HDF5")
     return resolve_path(explicit or os.environ.get(variable) or config["data"]["hdf5_path"])
 
 
 def write_json(path, value):
-    Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    Path(path).write_text(
+        json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"
+    )
 
 
 def read_jsonl(path):
@@ -72,6 +91,7 @@ def build_dataset(config, hdf5_path, output_dir):
         if hdf5_path is not None:
             raise ValueError("Multi-source experiments must not override one HDF5 path")
         from tensor_compression.downstream.multisource_readout_data import build_multisource_dataset
+
         return build_multisource_dataset(config, output_dir)
     config = copy.deepcopy(config)
     data, generation = config["data"], config["generation"]
@@ -83,8 +103,11 @@ def build_dataset(config, hdf5_path, output_dir):
         raise ValueError("Select at least one unique HDF5 field")
     random_shapes = data.get("shape_sampling")
     train_shapes = [] if random_shapes else parse_shapes(data["train_shapes"], allow_odd=True)
-    heldout = [] if random_shapes else (parse_shapes(data["heldout_shapes"], allow_odd=True)
-                                       if data.get("heldout_shapes") else [])
+    heldout = (
+        []
+        if random_shapes
+        else (parse_shapes(data["heldout_shapes"], allow_odd=True) if data.get("heldout_shapes") else [])
+    )
     if set(train_shapes) & set(heldout):
         raise ValueError("Held-out shapes must be disjoint from training shapes")
     multi_counts = list(generation.get("multi_counts", [2, 3, 4]))
@@ -95,11 +118,13 @@ def build_dataset(config, hdf5_path, output_dir):
         if not counts or any(type(n) is not int or n < 2 for n in counts):
             raise ValueError(f"{name} must contain integers >= 2")
     min_region = 1 if random_shapes else 2
-    if not region_shapes or any(len(size) != 2 or any(type(n) is not int or n < min_region for n in size)
-                               for size in region_shapes):
+    if not region_shapes or any(
+        len(size) != 2 or any(type(n) is not int or n < min_region for n in size) for size in region_shapes
+    ):
         raise ValueError(f"region_shapes must contain integer dimensions >= {min_region}")
-    if not statistic_shapes or any(len(size) != 2 or any(type(n) is not int or n < min_region for n in size)
-                                  for size in statistic_shapes):
+    if not statistic_shapes or any(
+        len(size) != 2 or any(type(n) is not int or n < min_region for n in size) for size in statistic_shapes
+    ):
         raise ValueError(f"statistic_region_shapes must contain integer dimensions >= {min_region}")
     for h, w in train_shapes + heldout:
         if "multi_point" in tasks and max(multi_counts) > h * w:
@@ -108,7 +133,9 @@ def build_dataset(config, hdf5_path, output_dir):
             raise ValueError("Every configured line length must fit both axes")
         if "region_values" in tasks and any(rh > h or rw > w for rh, rw in region_shapes):
             raise ValueError("Every configured region must fit every shape")
-        if set(tasks) & set(STAT_TASKS + LOCATION_TASKS) and any(rh > h or rw > w for rh, rw in statistic_shapes):
+        if set(tasks) & set(STAT_TASKS + LOCATION_TASKS) and any(
+            rh > h or rw > w for rh, rw in statistic_shapes
+        ):
             raise ValueError("Every statistic/search region must fit every shape")
     train_count = int(generation["train_states"])
     eval_count = int(generation["eval_states"] if random_shapes else generation["eval_states_per_shape"])
@@ -130,10 +157,14 @@ def build_dataset(config, hdf5_path, output_dir):
     source_verification = None
     if data.get("require_complete_ins_tracer"):
         from tensor_compression.downstream.ins_tracer_source import verify_receipt
+
         source_verification = verify_receipt(hdf5_path)
     with h5py.File(hdf5_path, "r") as handle:
         layouts = {field: list(handle[field].shape) for field in fields}
-        if any(len(shape) != 4 for shape in layouts.values()) or len({tuple(s) for s in layouts.values()}) != 1:
+        if (
+            any(len(shape) != 4 for shape in layouts.values())
+            or len({tuple(s) for s in layouts.values()}) != 1
+        ):
             raise ValueError("Fields must share [trajectory,time,height,width] axes in this HDF5 file")
         n, times, source_h, source_w = layouts[fields[0]]
         if random_shapes:
@@ -144,8 +175,11 @@ def build_dataset(config, hdf5_path, output_dir):
             raise ValueError("A requested crop exceeds the source field")
         samples = list(range(n))
         random.Random(int(generation["split_seed"])).shuffle(samples)
-        partitions = {"train": samples[:int(n * .8)], "val": samples[int(n * .8):int(n * .9)],
-                      "test": samples[int(n * .9):]}
+        partitions = {
+            "train": samples[: int(n * 0.8)],
+            "val": samples[int(n * 0.8) : int(n * 0.9)],
+            "test": samples[int(n * 0.9) :],
+        }
         if n < 20 or min(map(len, partitions.values())) < 2:
             raise ValueError("Need at least 20 source trajectories for 80/10/10 splits with >=2 each")
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -165,23 +199,32 @@ def build_dataset(config, hdf5_path, output_dir):
                 if random_shapes:
                     plan = evaluation_plan(train_shapes, heldout, anchors, fields, eval_count, rng)
                 else:
-                    plan = [(shape, fields[i % len(fields)]) for shape in train_shapes + heldout
-                            for i in range(eval_count)]
+                    plan = [
+                        (shape, fields[i % len(fields)])
+                        for shape in train_shapes + heldout
+                        for i in range(eval_count)
+                    ]
             rows = []
             for shape, field in plan:
                 h, w = shape
                 for _ in range(max_attempts):
-                    source = {"field": field, "sample_index": rng.choice(ids),
-                              "time_index": rng.randrange(times),
-                              "top_left": [rng.randrange(source_h - h + 1), rng.randrange(source_w - w + 1)],
-                              "grid_shape": [h, w]}
+                    source = {
+                        "field": field,
+                        "sample_index": rng.choice(ids),
+                        "time_index": rng.randrange(times),
+                        "top_left": [rng.randrange(source_h - h + 1), rng.randrange(source_w - w + 1)],
+                        "grid_shape": [h, w],
+                    }
                     key = json_hash(source)
                     if key in seen_sources:
                         rejected["duplicate_source_crop"] += 1
                         continue
                     r, c = source["top_left"]
-                    raw = torch.from_numpy(handle[field][source["sample_index"], source["time_index"],
-                                                         r:r + h, c:c + w].copy())
+                    raw = torch.from_numpy(
+                        handle[field][
+                            source["sample_index"], source["time_index"], r : r + h, c : c + w
+                        ].copy()
+                    )
                     try:
                         z, audit = normalize_field(raw, allow_singleton=bool(random_shapes))
                     except ValueError as exc:
@@ -189,22 +232,40 @@ def build_dataset(config, hdf5_path, output_dir):
                         continue
                     break
                 else:
-                    raise ValueError(f"Cannot sample a unique valid {split} crop for {field} {shape}; "
-                                     "reduce state counts or add source data")
+                    raise ValueError(
+                        f"Cannot sample a unique valid {split} crop for {field} {shape}; "
+                        "reduce state counts or add source data"
+                    )
                 seen_sources.add(key)
                 state = {"state_ref": key, "split": split, **source, "normalization": audit}
                 states.append(state)
-                active, multi, lines, regions, stats = (fitting_tasks(
-                    tasks, shape, multi_counts, line_counts, region_shapes, statistic_shapes)
-                    if random_shapes else (tasks, multi_counts, line_counts, region_shapes, statistic_shapes))
+                active, multi, lines, regions, stats = (
+                    fitting_tasks(tasks, shape, multi_counts, line_counts, region_shapes, statistic_shapes)
+                    if random_shapes
+                    else (tasks, multi_counts, line_counts, region_shapes, statistic_shapes)
+                )
                 for task in set(tasks) - set(active):
                     inapplicable[f"{split}/{h}x{w}/{task}"] += 1
                 for task in active:
-                    spec = sample_spec(task, shape, rng, multi_counts=multi,
-                                       line_counts=lines, region_shapes=regions,
-                                       statistic_region_shapes=stats, z=z)
-                    record = make_record(key, z, task, spec, variant=rng.choice(variants),
-                                         decimals=decimals, tolerance=tolerance)
+                    spec = sample_spec(
+                        task,
+                        shape,
+                        rng,
+                        multi_counts=multi,
+                        line_counts=lines,
+                        region_shapes=regions,
+                        statistic_region_shapes=stats,
+                        z=z,
+                    )
+                    record = make_record(
+                        key,
+                        z,
+                        task,
+                        spec,
+                        variant=rng.choice(variants),
+                        decimals=decimals,
+                        tolerance=tolerance,
+                    )
                     validate_record(record, z)
                     rows.append(record)
             records[split] = rows
@@ -213,24 +274,43 @@ def build_dataset(config, hdf5_path, output_dir):
     for split, rows in records.items():
         write_jsonl(output_dir / f"{split}.jsonl", rows)
     files = ["states.jsonl", "train.jsonl", "val.jsonl", "test.jsonl"]
-    metadata = {"format": FORMAT, "prompt_version": PROMPT_VERSION,
-                "source": {"path_hint": str(hdf5_path), "field_layouts": layouts},
-                "trajectory_splits": partitions, "train_shapes": train_shapes, "heldout_shapes": heldout,
-                "tasks": tasks, "generation": generation, "config": config,
-                "normalization": "float32_population_zscore_eps1e-6_then_fp16",
-                "scoring": {"absolute_tolerance": tolerance, "answer_decimals": decimals,
-                            "invalid_answer_counts_as_wrong": True},
-                "rejected_attempts": dict(rejected),
-                "counts": {split: len(rows) for split, rows in records.items()},
-                "task_counts": {split: dict(Counter(r["task_type"] for r in rows)) for split, rows in records.items()},
-                "files": {name: sha256_file(output_dir / name) for name in files}}
+    metadata = {
+        "format": FORMAT,
+        "prompt_version": PROMPT_VERSION,
+        "source": {"path_hint": str(hdf5_path), "field_layouts": layouts},
+        "trajectory_splits": partitions,
+        "train_shapes": train_shapes,
+        "heldout_shapes": heldout,
+        "tasks": tasks,
+        "generation": generation,
+        "config": config,
+        "normalization": "float32_population_zscore_eps1e-6_then_fp16",
+        "scoring": {
+            "absolute_tolerance": tolerance,
+            "answer_decimals": decimals,
+            "invalid_answer_counts_as_wrong": True,
+        },
+        "rejected_attempts": dict(rejected),
+        "counts": {split: len(rows) for split, rows in records.items()},
+        "task_counts": {
+            split: dict(Counter(r["task_type"] for r in rows)) for split, rows in records.items()
+        },
+        "files": {name: sha256_file(output_dir / name) for name in files},
+    }
     if random_shapes:
-        metadata.update(shape_sampling=random_shapes, allow_singleton=True,
-                        shape_boundary_anchors=anchors, inapplicable_tasks=dict(inapplicable),
-                        state_counts=dict(Counter(s["split"] for s in states)),
-                        shape_counts={split: dict(Counter("x".join(map(str, s["grid_shape"]))
-                                                       for s in states if s["split"] == split))
-                                      for split in partitions})
+        metadata.update(
+            shape_sampling=random_shapes,
+            allow_singleton=True,
+            shape_boundary_anchors=anchors,
+            inapplicable_tasks=dict(inapplicable),
+            state_counts=dict(Counter(s["split"] for s in states)),
+            shape_counts={
+                split: dict(
+                    Counter("x".join(map(str, s["grid_shape"])) for s in states if s["split"] == split)
+                )
+                for split in partitions
+            },
+        )
     if source_verification:
         metadata["source"]["complete_file_verification"] = source_verification
     write_json(output_dir / "metadata.json", metadata)
@@ -246,7 +326,10 @@ class PointReadoutDataset:
         if cls is PointReadoutDataset and metadata_path.is_file():
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             if metadata.get("source", {}).get("kind") == "multisource":
-                from tensor_compression.downstream.multisource_readout_data import MultiSourcePointReadoutDataset
+                from tensor_compression.downstream.multisource_readout_data import (
+                    MultiSourcePointReadoutDataset,
+                )
+
                 return MultiSourcePointReadoutDataset(qa_dir, split, cache_size=cache_size, suite=suite)
         return super().__new__(cls)
 
@@ -262,7 +345,9 @@ class PointReadoutDataset:
             raise ValueError("Dataset build did not finish")
         self.metadata = json.loads((self.qa_dir / "metadata.json").read_text(encoding="utf-8"))
         if self.metadata["format"] != FORMAT or self.metadata["prompt_version"] != PROMPT_VERSION:
-            raise ValueError("Unsupported field-QA protocol: rebuild v2 data; v1 prompts/checkpoints are incompatible")
+            raise ValueError(
+                "Unsupported field-QA protocol: rebuild v2 data; v1 prompts/checkpoints are incompatible"
+            )
         expected_files = {"states.jsonl", "train.jsonl", "val.jsonl", "test.jsonl"}
         if set(self.metadata["files"]) != expected_files:
             raise ValueError("Incomplete dataset manifest")
@@ -314,11 +399,17 @@ class PointReadoutDataset:
         h, w = state["grid_shape"]
         dataset = self.handle[state["field"]]
         sample, time = state["sample_index"], state["time_index"]
-        if not (0 <= sample < dataset.shape[0] and 0 <= time < dataset.shape[1]
-                and 0 <= r <= dataset.shape[2] - h and 0 <= c <= dataset.shape[3] - w):
+        if not (
+            0 <= sample < dataset.shape[0]
+            and 0 <= time < dataset.shape[1]
+            and 0 <= r <= dataset.shape[2] - h
+            and 0 <= c <= dataset.shape[3] - w
+        ):
             raise ValueError("Source crop is outside HDF5 bounds")
-        z, audit = normalize_field(torch.from_numpy(dataset[sample, time, r:r+h, c:c+w].copy()),
-                                   allow_singleton=self.metadata.get("allow_singleton", False))
+        z, audit = normalize_field(
+            torch.from_numpy(dataset[sample, time, r : r + h, c : c + w].copy()),
+            allow_singleton=self.metadata.get("allow_singleton", False),
+        )
         if audit != state["normalization"]:
             raise ValueError(f"Source crop changed: {state_ref}")
         if self.cache_size:
@@ -336,8 +427,11 @@ class PointReadoutDataset:
     def audit(self):
         for index in range(len(self)):
             self[index]
-        return {"questions": len(self), "states": len({r['state_ref'] for r in self.records}),
-                "identity": self.identity}
+        return {
+            "questions": len(self),
+            "states": len({r["state_ref"] for r in self.records}),
+            "identity": self.identity,
+        }
 
     def close(self):
         if self.handle is not None:

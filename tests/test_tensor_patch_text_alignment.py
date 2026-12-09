@@ -11,7 +11,7 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from scripts.train_tensor_patch_text_alignment import (
+from tensor_compression.workflows.alignment import (
     AlignmentAnchor,
     AlignmentProjectionPair,
     DistributedEvalSampler,
@@ -195,13 +195,8 @@ def test_reconstruction_relative_metric_uses_aggregate_variance() -> None:
         target=target,
     )
 
-    assert metrics["relative_rmse_to_target_std"] == pytest.approx(
-        metrics["rmse"] / metrics["target_std"]
-    )
-    assert (
-        metrics["mean_record_relative_rmse_to_target_std"]
-        > metrics["relative_rmse_to_target_std"]
-    )
+    assert metrics["relative_rmse_to_target_std"] == pytest.approx(metrics["rmse"] / metrics["target_std"])
+    assert metrics["mean_record_relative_rmse_to_target_std"] > metrics["relative_rmse_to_target_std"]
 
 
 class _AddBlock(torch.nn.Module):
@@ -562,6 +557,7 @@ def test_config_defaults_keep_primary_out_of_lower_auxiliary_layers(monkeypatch)
                 "teacher_layer": 4,
                 "auxiliary_teacher_layers": [6, 2],
                 "auxiliary_teacher_layer_weights": [0.25, 0.5],
+                "native_centered_contrastive_loss_weight": 0.5,
             },
         },
     )
@@ -1148,9 +1144,7 @@ def test_probe_targets_match_visible_numeric_operation(
     parameters: tuple[int, ...],
     expected: float,
 ) -> None:
-    patch = torch.tensor(
-        [[[[1.0, 2.0, 3.0], [4.0, 6.0, 8.0], [10.0, 12.0, 14.0]]]]
-    )
+    patch = torch.tensor([[[[1.0, 2.0, 3.0], [4.0, 6.0, 8.0], [10.0, 12.0, 14.0]]]])
     anchor = AlignmentAnchor(
         name="test",
         mode="probe",
@@ -1247,9 +1241,7 @@ def test_teacher_probe_preflight_warning_uses_family_median_without_aborting() -
         }
     }
 
-    assert teacher_probe_preflight_warnings(preflight, warn_below_correlation=0.1) == [
-        "region_range=0.0200"
-    ]
+    assert teacher_probe_preflight_warnings(preflight, warn_below_correlation=0.1) == ["region_range=0.0200"]
 
 
 def test_teacher_probe_preflight_warning_can_be_disabled() -> None:
@@ -1269,16 +1261,12 @@ def test_teacher_probe_preflight_warnings_identify_weak_auxiliary_layer() -> Non
         "layers": {
             "2": {
                 "families": {
-                    "point_value": {
-                        "hidden_similarity_vs_negative_target_distance_pearson_median": 0.2
-                    }
+                    "point_value": {"hidden_similarity_vs_negative_target_distance_pearson_median": 0.2}
                 }
             },
             "6": {
                 "families": {
-                    "point_value": {
-                        "hidden_similarity_vs_negative_target_distance_pearson_median": 0.03
-                    }
+                    "point_value": {"hidden_similarity_vs_negative_target_distance_pearson_median": 0.03}
                 }
             },
         }

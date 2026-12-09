@@ -25,98 +25,11 @@ env/
 .DS_Store
 Thumbs.db
 
-# Paper release configuration allowlist
-/configs/*
-!/configs/field_to_llm_stage1.yaml
-!/configs/field_to_llm_direct_qa.yaml
-!/configs/field_to_llm_cross_attention.yaml
-!/configs/field_to_llm_cross_attention_scratch.yaml
-!/configs/field_to_llm_variable_shape.yaml
-!/configs/field_to_llm_variable_shape_mixed.yaml
-!/configs/field_to_llm_point_readout.yaml
-!/configs/field_to_llm_block_readout.yaml
-!/configs/field_to_llm_ins_tracer.yaml
-!/configs/field_to_llm_multisource.yaml
-!/configs/field_to_llm_multisource_v2.yaml
-!/configs/source_manifests/
-/configs/source_manifests/*
-!/configs/source_manifests/acoustic_scattering_inclusions/
-!/configs/source_manifests/euler_multi_quadrants_openBC/
-!/configs/source_manifests/euler_multi_quadrants_periodicBC/
-!/configs/source_manifests/gray_scott_reaction_diffusion/
-!/configs/field_to_llm_benchmark.yaml
-!/configs/field_to_llm_stage1_adapter_ablation.yaml
-!/configs/field_to_llm_no_learned_stage1_ablation.yaml
-!/configs/field_to_llm_stage1_reference.yaml
-!/configs/stage1_test_protocol_lock.example.json
-
-# Paper release entry-point allowlist
-/scripts/*
-!/scripts/train_tensor_patch_text_alignment.py
-!/scripts/build_tensor_patch_qa.py
-!/scripts/build_tensor_patch_matched_qa.py
-!/scripts/build_variable_shape_qa.py
-!/scripts/build_point_readout_qa.py
-!/scripts/train_point_readout.py
-!/scripts/prepare_readout_training_cache.py
-!/scripts/readout_prefetch.py
-!/scripts/readout_input_runtime.py
-!/scripts/readout_distributed.py
-!/scripts/score_point_readout.py
-!/scripts/benchmark_point_readout.py
-!/scripts/benchmark_readout_efficiency.py
-!/scripts/compare_block_readout.py
-!/scripts/chat_point_readout.py
-!/scripts/setup_field_qa_server.sh
-!/scripts/check_field_qa_environment.py
-!/scripts/download_pdebench_field.py
-!/scripts/download_ins_tracer.py
-!/scripts/download_the_well.py
-!/scripts/mixed_shape_qa.py
-!/scripts/analyze_field_predictions.py
-!/scripts/evaluate_variable_shape_checkpoint.py
-!/scripts/summarize_variable_shape_run.py
-!/scripts/train_tensor_llm_adapter.py
-!/scripts/train_tensor_qwen_cross_attention.py
-!/scripts/evaluate_frozen_qwen_patch_qa.py
-!/scripts/benchmark_tensor_qwen_inference.py
-!/scripts/train_tensor_qwen_stage1_ablation.py
-!/scripts/compare_tensor_qwen_stage1_ablation.py
-
-# Paper release test allowlist
-/tests/*
-!/tests/test_config_and_normalization.py
-!/tests/test_patch_qa_contract.py
-!/tests/test_tensor_patch_text_alignment.py
-!/tests/test_tensor_patch_matched_qa.py
-!/tests/test_direct_qa_warm_start.py
-!/tests/test_frozen_qwen_patch_qa.py
-!/tests/test_tensor_qwen_cross_attention.py
-!/tests/test_variable_shape_fields.py
-!/tests/test_point_readout.py
-!/tests/test_readout_training_cache.py
-!/tests/test_readout_prefetch.py
-!/tests/test_readout_position_cache.py
-!/tests/test_readout_answer_ce.py
-!/tests/test_readout_input_pipeline.py
-!/tests/test_readout_verified_validation.py
-!/tests/test_readout_efficiency.py
-!/tests/test_readout_distributed.py
-!/tests/test_block_readout.py
-!/tests/test_ins_tracer_readout.py
-!/tests/test_the_well_source.py
-!/tests/test_multisource_readout.py
-!/tests/test_multisource_protocol.py
-!/tests/test_field_query_program.py
-!/tests/test_multisource_v2.py
-!/tests/test_multisource_v2_training.py
-!/tests/test_readout_evaluation_v2.py
-!/tests/test_point_readout_performance.py
-!/tests/test_chat_point_readout.py
-!/tests/test_mixed_shape_fields.py
-!/tests/test_tensor_qwen_inference_benchmark.py
-!/tests/test_tensor_qwen_stage1_ablation.py
-!/tests/test_compare_tensor_qwen_stage1_ablation.py
+# Local paper working materials
+/tmp/
+/docs/*
+!/docs/sources.md
+!/docs/reproduction.md
 
 # Historical compression, editor, and downstream-evaluation implementation
 /src/tensor_compression/adapters/
@@ -136,7 +49,6 @@ Thumbs.db
 
 # Local research history and paper-authoring artifacts
 /training_workflow.md
-/docs/
 /figures/
 
 # Data, checkpoints, model weights, and generated outputs
@@ -169,7 +81,7 @@ configs/local_*.yaml
 /tmp_svg_render/
 /submission_code/
 
-# Local experiment assets and disposable products (safe for git add .).
+# Local experiment assets and generated files.
 /.cache/
 /assets/
 /artifacts/
@@ -212,3 +124,45 @@ id_ed25519*
 *.egg-info/
 /build/
 /dist/
+
+/scripts/
+
+/configs/*
+!/configs/source_manifests/
+/tests/*
+!/tests/fixtures/
+!/configs/field_to_llm_cross_attention.yaml
+!/configs/field_to_llm_cross_attention_scratch.yaml
+!/configs/field_to_llm_direct_qa.yaml
+!/configs/field_to_llm_multisource_v2.yaml
+!/configs/field_to_llm_stage1.yaml
+!/configs/source_manifests/acoustic_scattering_inclusions/source_manifest.json
+!/configs/source_manifests/euler_multi_quadrants_openBC/source_manifest.json
+!/configs/source_manifests/gray_scott_reaction_diffusion/source_manifest.json
+!/tests/test_block_readout.py
+!/tests/test_chat_point_readout.py
+!/tests/test_config_and_normalization.py
+!/tests/test_direct_qa_warm_start.py
+!/tests/test_field_query_program.py
+!/tests/test_frozen_qwen_patch_qa.py
+!/tests/test_ins_tracer_readout.py
+!/tests/test_multisource_protocol.py
+!/tests/test_multisource_readout.py
+!/tests/test_multisource_v2.py
+!/tests/test_multisource_v2_training.py
+!/tests/test_patch_qa_contract.py
+!/tests/test_point_readout.py
+!/tests/test_point_readout_performance.py
+!/tests/test_readout_answer_ce.py
+!/tests/test_readout_distributed.py
+!/tests/test_readout_efficiency.py
+!/tests/test_readout_evaluation_v2.py
+!/tests/test_readout_input_pipeline.py
+!/tests/test_readout_position_cache.py
+!/tests/test_readout_prefetch.py
+!/tests/test_readout_training_cache.py
+!/tests/test_readout_verified_validation.py
+!/tests/test_tensor_patch_matched_qa.py
+!/tests/test_tensor_patch_text_alignment.py
+!/tests/test_tensor_qwen_cross_attention.py
+!/tests/test_the_well_source.py

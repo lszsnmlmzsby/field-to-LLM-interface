@@ -19,9 +19,7 @@ PATCH_QA_BUILD_MARKER = ".build_in_progress.json"
 PATCH_LATENT_FORMAT = "tensor_patch_latent_v1"
 PATCH_LATENT_AUDIT_FORMAT = "per_patch_zscore_v1"
 STAGE1_ALIGNMENT_CHECKPOINT_TYPE = "tensor_patch_text_alignment"
-STAGE1_ALIGNMENT_CHECKPOINT_FILENAMES = frozenset(
-    {"alignment_best.pt", "alignment_last.pt"}
-)
+STAGE1_ALIGNMENT_CHECKPOINT_FILENAMES = frozenset({"alignment_best.pt", "alignment_last.pt"})
 
 
 def validate_stage1_alignment_checkpoint_payload(
@@ -29,15 +27,10 @@ def validate_stage1_alignment_checkpoint_payload(
     *,
     path: str | Path,
 ) -> dict[str, Any]:
-    """Validate the provenance envelope of a complete Stage-1 checkpoint.
+    """Validate alignment checkpoint type, phase, and complete provenance.
 
-    Version 3 checkpoints carry an explicit type and phase.  Older checkpoints
-    predate those fields, so the only trustworthy discriminator left is the
-    canonical Stage-1 alignment filename, together with the complete payload
-    written by the old alignment saver.  In particular, an old
-    ``patch_ae_pretrain_*.pt`` file must never be accepted as an alignment
-    initializer merely because it contains an adapter state dict.
-    """
+    Version 3 records type and phase explicitly. Earlier checkpoints use the canonical
+    alignment filename and required payload fields to establish their format."""
     if not isinstance(payload, Mapping):
         raise ValueError(f"Unsupported Stage-1 checkpoint payload: {path}")
 
@@ -45,8 +38,7 @@ def validate_stage1_alignment_checkpoint_payload(
         checkpoint_version = int(payload.get("checkpoint_version", 0))
     except (TypeError, ValueError) as exc:
         raise ValueError(
-            f"Stage-1 checkpoint_version must be an integer, got "
-            f"{payload.get('checkpoint_version')!r}."
+            f"Stage-1 checkpoint_version must be an integer, got " f"{payload.get('checkpoint_version')!r}."
         ) from exc
     if checkpoint_version < 0:
         raise ValueError(f"Stage-1 checkpoint_version must be non-negative, got {checkpoint_version}.")
@@ -63,7 +55,9 @@ def validate_stage1_alignment_checkpoint_payload(
                 f"got {checkpoint_type!r}."
             )
         if checkpoint_phase != "alignment":
-            phase_description = "missing checkpoint_phase" if not checkpoint_phase else f"got {checkpoint_phase!r}"
+            phase_description = (
+                "missing checkpoint_phase" if not checkpoint_phase else f"got {checkpoint_phase!r}"
+            )
             raise ValueError(
                 "Direct Stage 2 requires a completed Stage-1 alignment checkpoint, not a patch-AE warmup "
                 "checkpoint; version 3 or newer must have checkpoint_phase='alignment'; "
@@ -74,8 +68,7 @@ def validate_stage1_alignment_checkpoint_payload(
     else:
         if checkpoint_type and checkpoint_type != STAGE1_ALIGNMENT_CHECKPOINT_TYPE:
             raise ValueError(
-                "The checkpoint declares a non-Stage-1 type: "
-                f"checkpoint_type={checkpoint_type!r}."
+                "The checkpoint declares a non-Stage-1 type: " f"checkpoint_type={checkpoint_type!r}."
             )
         if checkpoint_phase and checkpoint_phase != "alignment":
             raise ValueError(
@@ -182,7 +175,9 @@ def _identity_integer(value: Any, name: str) -> int:
 
 def _identity_pair(value: Any, name: str) -> list[int]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 2:
-        raise ValueError(f"Patch metadata field {name} must be a two-element integer sequence, got {value!r}.")
+        raise ValueError(
+            f"Patch metadata field {name} must be a two-element integer sequence, got {value!r}."
+        )
     return [
         _identity_integer(value[0], f"{name}[0]"),
         _identity_integer(value[1], f"{name}[1]"),
@@ -193,26 +188,20 @@ def latent_identity_from_record(record: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(record, Mapping):
         raise ValueError(f"A patch-latent record must be a mapping, got {type(record).__name__}.")
     top_level_field = record.get("field")
-    metadata_field = (
-        record["metadata"].get("field")
-        if isinstance(record.get("metadata"), Mapping)
-        else None
-    )
-    if top_level_field is not None and metadata_field is not None and str(top_level_field) != str(
-        metadata_field
+    metadata_field = record["metadata"].get("field") if isinstance(record.get("metadata"), Mapping) else None
+    if (
+        top_level_field is not None
+        and metadata_field is not None
+        and str(top_level_field) != str(metadata_field)
     ):
-        raise ValueError(
-            "A formal patch-latent record has inconsistent top-level and metadata field values."
-        )
+        raise ValueError("A formal patch-latent record has inconsistent top-level and metadata field values.")
     field = top_level_field
     fields_field = None
     fields = record.get("fields")
     if isinstance(fields, Sequence) and not isinstance(fields, (str, bytes)) and fields:
         fields_field = fields[0]
         if field is not None and str(field) != str(fields_field):
-            raise ValueError(
-                "A formal patch-latent record has inconsistent field and fields[0] values."
-            )
+            raise ValueError("A formal patch-latent record has inconsistent field and fields[0] values.")
         if metadata_field is not None and str(metadata_field) != str(fields_field):
             raise ValueError(
                 "A formal patch-latent record has inconsistent metadata.field and fields[0] values."
@@ -272,7 +261,7 @@ def latent_qa_stats_from_record(record: Mapping[str, Any]) -> dict[str, float]:
     if not isinstance(audit, Mapping) or str(audit.get("format", "")) != PATCH_LATENT_AUDIT_FORMAT:
         raise ValueError(
             "A formal patch QA record is missing latent_audit provenance. Regenerate the QA JSONL with "
-            "scripts/build_tensor_patch_qa.py."
+            "src/tensor_compression/workflows/build_mcq.py."
         )
     result: dict[str, float] = {}
     for name in ("mean", "std", "scale"):
@@ -371,7 +360,10 @@ def validate_patch_latent_payload(
 
     if expected_qa_stats is not None:
         observed_stats = payload.get("qa_value_space")
-        if not isinstance(observed_stats, Mapping) or str(observed_stats.get("mode", "")) != "per_patch_zscore":
+        if (
+            not isinstance(observed_stats, Mapping)
+            or str(observed_stats.get("mode", "")) != "per_patch_zscore"
+        ):
             raise ValueError(f"Latent cache has invalid QA value-space metadata at {source}.")
         for name in ("mean", "std", "scale"):
             try:

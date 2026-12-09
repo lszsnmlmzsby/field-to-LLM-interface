@@ -1,4 +1,5 @@
 """Launch-local verification reuse keeps validation semantics and compact state RAM."""
+
 from __future__ import annotations
 
 import copy
@@ -12,7 +13,10 @@ from test_multisource_readout import config
 from test_readout_training_cache import cache_inputs, prepare
 from tensor_compression.downstream import multisource_readout_data as multi
 from tensor_compression.downstream import point_readout_data
-from tensor_compression.downstream.readout_training_cache import PreparedTrainingDataset, validate_training_cache
+from tensor_compression.downstream.readout_training_cache import (
+    PreparedTrainingDataset,
+    validate_training_cache,
+)
 
 
 @pytest.mark.parametrize("split", ["val", "test"])
@@ -22,9 +26,11 @@ def test_verified_validation_keeps_all_rows_audit_and_identity(cache_inputs, mon
     manifest = validate_training_cache(output)
     original = multi.MultiSourcePointReadoutDataset(qa, split)
     eager = point_readout_data.read_jsonl
+
     def guarded_read(path):
         assert Path(path).name != "states.jsonl", "states must be streamed"
         return eager(path)
+
     with monkeypatch.context() as patch:
         patch.setattr(multi, "sha256_file", lambda *_: pytest.fail("duplicate whole-file hashing"))
         patch.setattr(point_readout_data, "read_jsonl", guarded_read)
@@ -91,8 +97,7 @@ def test_prepared_shape_columns_are_exact_readonly_views(cache_inputs):
         assert expected_shapes == [tuple(row["grid_shape"]) for row in data.records]
     finally:
         data.close()
-    # Error tracebacks and the trainer's length table can outlive the dataset.
-    # Their views must keep the mapping alive instead of accessing freed memory.
+    # Surviving views retain their mapping after the dataset closes.
     assert prompt.tolist() == expected_prompt and answer.tolist() == expected_answer
     assert list(zip(heights.tolist(), widths.tolist())) == expected_shapes
     assert int(lengths[0]) == len(prompt) + len(answer)

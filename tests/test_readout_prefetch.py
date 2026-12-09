@@ -1,4 +1,5 @@
 """CPU/spawn prefetch checks; no remote GPU performance claims."""
+
 from __future__ import annotations
 
 import json
@@ -11,7 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from scripts import readout_prefetch as prefetch
+from tensor_compression.workflows import readout_prefetch as prefetch
 from tensor_compression.downstream.point_readout import json_hash
 from tensor_compression.downstream.readout_training_cache import ARRAY_FILES, CACHE_FORMAT, INDEX_DTYPE
 
@@ -22,18 +23,26 @@ def cache_fixture(path, *, bad_field_offset=False):
     fields = np.arange(24, dtype=np.float16) / 8
     tokens = np.arange(28, dtype=np.uint32) + 100
     for i in range(4):
-        index[i] = (2, 3, i * 6, 4, 3, i * 7,
-                    f"qa{i}".encode(), f"state{i}".encode(), 0)
+        index[i] = (2, 3, i * 6, 4, 3, i * 7, f"qa{i}".encode(), f"state{i}".encode(), 0)
     if bad_field_offset:
         index[2]["field_offset"] = 10000
     np.save(path / "index.npy", index)
     np.save(path / "token_lengths.npy", np.full(4, 7, dtype="<u4"))
     np.save(path / "fields.npy", fields)
     tokens.tofile(path / "tokens.bin")
-    manifest = {"format": CACHE_FORMAT, "status": "complete", "split": "train",
-                "files": {name: {} for name in ARRAY_FILES}, "metadata": {},
-                "identity": json_hash({}), "qa_dir": str(path), "questions": 4,
-                "field_values": len(fields), "token_count": len(tokens), "tasks": ["single_point"]}
+    manifest = {
+        "format": CACHE_FORMAT,
+        "status": "complete",
+        "split": "train",
+        "files": {name: {} for name in ARRAY_FILES},
+        "metadata": {},
+        "identity": json_hash({}),
+        "qa_dir": str(path),
+        "questions": 4,
+        "field_values": len(fields),
+        "token_count": len(tokens),
+        "tasks": ["single_point"],
+    }
     (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return path
 
@@ -50,7 +59,9 @@ def test_order_duplicates_tokens_and_retry_identity(tmp_path, workers):
         assert update.items[0] is update.items[2]
         assert loader.get((0, 0)) is update
         assert loader.prefetch((0, 0), [2, 0, 2, 3])
-        np.testing.assert_array_equal(update.item(2).field, np.arange(12, 18, dtype=np.float32).reshape(1, 2, 3) / 8)
+        np.testing.assert_array_equal(
+            update.item(2).field, np.arange(12, 18, dtype=np.float32).reshape(1, 2, 3) / 8
+        )
         assert update.item(2).field.dtype == np.float32
         assert update.item(2).field.flags.writeable
         prompt, answer = update.token_pair(2)
@@ -151,7 +162,7 @@ def _blocked_worker(cache_dir, tasks, results):
 def test_timeout_terminates_spawned_workers_and_discards_pending(tmp_path, monkeypatch):
     cache = cache_fixture(tmp_path / "cache")
     monkeypatch.setattr(prefetch, "_reader_worker", _blocked_worker)
-    loader = prefetch.PreparedBatchLoader(cache, workers=1, timeout_seconds=.05)
+    loader = prefetch.PreparedBatchLoader(cache, workers=1, timeout_seconds=0.05)
     assert loader.prefetch("blocked", [0])
     with pytest.raises(TimeoutError, match="Timed out"):
         loader.get("blocked")
@@ -173,9 +184,18 @@ def test_empty_rank_and_load_convenience(tmp_path, workers):
         loader.release()
 
 
-@pytest.mark.parametrize("kwargs", [{"workers": -1}, {"workers": 5}, {"prefetch_updates": 0},
-                                    {"max_bytes": 0}, {"timeout_seconds": 0},
-                                    {"timeout_seconds": float("inf")}, {"pin_memory": True}])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"workers": -1},
+        {"workers": 5},
+        {"prefetch_updates": 0},
+        {"max_bytes": 0},
+        {"timeout_seconds": 0},
+        {"timeout_seconds": float("inf")},
+        {"pin_memory": True},
+    ],
+)
 def test_invalid_configuration_fails_before_opening_cache(tmp_path, kwargs):
     with pytest.raises(ValueError):
         prefetch.PreparedBatchLoader(tmp_path / "absent", **kwargs)

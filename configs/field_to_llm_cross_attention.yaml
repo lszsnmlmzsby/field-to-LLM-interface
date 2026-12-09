@@ -1,6 +1,4 @@
-# Final paper model: full-grid cross-attention into a frozen 14B LLM.
-# Required: FIELD_TO_LLM_ROOT, FIELD_TO_LLM_ALIGNMENT_CHECKPOINT,
-# and FIELD_TO_LLM_DIRECT_CHECKPOINT.
+# Supplementary MCQ model: initialize spatial memory from prefix QA.
 
 storage:
   hf_home: ${FIELD_TO_LLM_ROOT}/hf_cache
@@ -49,7 +47,7 @@ training:
   run_name: field_to_llm_cross_attention
   output_root: ${FIELD_TO_LLM_ROOT}/runs
   epochs: 2
-  max_updates: 0
+  max_updates: 31938
   batch_size: 3
   gradient_accumulation_steps: 1
   questions_per_state_group: 3
@@ -87,8 +85,8 @@ runtime:
   serialize_llm_loading: true
   low_cpu_mem_usage: true
   min_host_memory_available_gib: 16
-  max_wall_clock_hours: 8.0
-  final_eval_reserve_minutes: 70
+  max_wall_clock_hours: 0.0
+  final_eval_reserve_minutes: 0
   save_every_updates: 1000
   resume: null
   console_progress: true

@@ -16,7 +16,7 @@ for path in (PROJECT_ROOT, PROJECT_ROOT / "src"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from scripts.train_tensor_qwen_cross_attention import (
+from tensor_compression.workflows.mcq import (
     CHECKPOINT_TYPE,
     CHECKPOINT_VERSION,
     DenseTensorMemory,
@@ -261,16 +261,10 @@ class TestDirectCrossRawInput(unittest.TestCase):
             argv = [
                 "train_tensor_qwen_cross_attention.py",
                 "--config",
-                str(
-                    PROJECT_ROOT
-                    / "configs"
-                    / "field_to_llm_cross_attention_scratch.yaml"
-                ),
+                str(PROJECT_ROOT / "configs" / "field_to_llm_cross_attention_scratch.yaml"),
             ]
 
-            with patch.dict(os.environ, environment, clear=True), patch.object(
-                sys, "argv", argv
-            ):
+            with patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", argv):
                 args = parse_args()
 
             self.assertEqual(args.input_source, "raw_hdf5")
@@ -324,9 +318,7 @@ class TestDirectCrossRawInput(unittest.TestCase):
             root = Path(directory)
             hdf5_path = root / "pdebench.hdf5"
             jsonl_path = root / "train.jsonl"
-            values = torch.arange(2 * 1 * 4 * 4, dtype=torch.float32).reshape(
-                2, 1, 4, 4
-            )
+            values = torch.arange(2 * 1 * 4 * 4, dtype=torch.float32).reshape(2, 1, 4, 4)
             values[1, 0] = values[1, 0].square()
             with h5py.File(hdf5_path, "w") as handle:
                 handle.create_dataset("density", data=values.numpy())
@@ -382,12 +374,8 @@ class TestDirectCrossRawInput(unittest.TestCase):
                     self.assertEqual(read_raw_patch.call_count, 1)
                     self.assertIs(first, repeated)
 
-                expected_first = (first_raw - first_raw.mean()) / (
-                    first_raw.std(unbiased=False) + 1.0e-6
-                )
-                expected_second = (second_raw - second_raw.mean()) / (
-                    second_raw.std(unbiased=False) + 1.0e-6
-                )
+                expected_first = (first_raw - first_raw.mean()) / (first_raw.std(unbiased=False) + 1.0e-6)
+                expected_second = (second_raw - second_raw.mean()) / (second_raw.std(unbiased=False) + 1.0e-6)
                 torch.testing.assert_close(first, expected_first)
                 torch.testing.assert_close(
                     dataset.load_shuffled_latent(0),
@@ -520,9 +508,7 @@ class TestMachinePathOverrides(unittest.TestCase):
                 str(PROJECT_ROOT / "configs" / "field_to_llm_cross_attention.yaml"),
             ]
 
-            with patch.dict(os.environ, environment, clear=True), patch.object(
-                sys, "argv", argv
-            ):
+            with patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", argv):
                 args = parse_args()
 
             self.assertEqual(

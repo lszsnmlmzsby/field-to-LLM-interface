@@ -1,4 +1,5 @@
 """Executable-query integration on tiny fixtures, not remote model readiness."""
+
 from __future__ import annotations
 
 import copy
@@ -22,16 +23,29 @@ def rows(path):
 @pytest.fixture
 def v2_config(config):
     result = copy.deepcopy(config)
-    result["data"]["sources"] = [source for source in result["data"]["sources"]
-                                  if source["id"] != "euler_multi_quadrants_periodicBC"]
+    result["data"]["sources"] = [
+        source for source in result["data"]["sources"] if source["id"] != "euler_multi_quadrants_periodicBC"
+    ]
     result["generation"].update(
-        tasks=list(PROGRAM_TASKS), train_states=144, eval_states=160,
-        train_states_by_source={"ins": 24, "acoustic_scattering_inclusions": 32,
-                                "euler_multi_quadrants_openBC": 64, "gray_scott_reaction_diffusion": 24},
-        query_program={"enabled": True, "tasks_per_state": 11, "diagnostic_states_per_source": 4,
-                       "read_count_max": 8, "line_count_max": 5, "region_value_max_cells": 8,
-                       "statistic_max_cells": 16,
-                       "capability_weights": {"readout": 4, "localization": 3, "aggregation": 2, "composition": 1}},
+        tasks=list(PROGRAM_TASKS),
+        train_states=144,
+        eval_states=160,
+        train_states_by_source={
+            "ins": 24,
+            "acoustic_scattering_inclusions": 32,
+            "euler_multi_quadrants_openBC": 64,
+            "gray_scott_reaction_diffusion": 24,
+        },
+        query_program={
+            "enabled": True,
+            "tasks_per_state": 11,
+            "diagnostic_states_per_source": 4,
+            "read_count_max": 8,
+            "line_count_max": 5,
+            "region_value_max_cells": 8,
+            "statistic_max_cells": 16,
+            "capability_weights": {"readout": 4, "localization": 3, "aggregation": 2, "composition": 1},
+        },
     )
     return result
 
@@ -67,7 +81,7 @@ def test_explicit_budgets_complete_inventory_and_paired_language(v2_config, tmp_
         assert metadata["query_budget_shortfall"][split] == metadata["state_counts"][split] * 11 - len(main)
         assert sum(metadata["capability_question_counts"][split].values()) == len(main)
         for row in main.records:
-            expected = .02 if row["task_type"] == "threshold_fraction" else .2
+            expected = 0.02 if row["task_type"] == "threshold_fraction" else 0.2
             assert row["oracle"]["absolute_tolerance"] == expected
         if split != "train":
             language = PointReadoutDataset(directory, None, split, cache_size=2, suite="language")
@@ -82,7 +96,9 @@ def test_explicit_budgets_complete_inventory_and_paired_language(v2_config, tmp_
                 assert pair[0]["question"] != pair[1]["question"]
                 assert pair[0]["answer"] == pair[1]["answer"]
                 assert {row["language_group"] for row in pair} == {"seen", "heldout"}
-            assert {row["template_family"] for row in language.records if row["language_group"] == "heldout"} <= set(TEMPLATE_SPLITS[split])
+            assert {
+                row["template_family"] for row in language.records if row["language_group"] == "heldout"
+            } <= set(TEMPLATE_SPLITS[split])
             language.close()
         main.close()
     with pytest.raises(ValueError, match="val/test"):
@@ -138,8 +154,11 @@ def test_language_files_and_partitions_checked_even_with_rehashed_manifest(v2_co
 
 def test_trajectory_and_time_cycles_cover_before_repeating():
     field = {"label": "p", "sample_varying": True, "time_varying": True}
-    entry = {"selected_fields": [field], "trajectory_partition": {"train": [0, 1, 2]},
-             "layout": {"time_steps": 5}}
+    entry = {
+        "selected_fields": [field],
+        "trajectory_partition": {"train": [0, 1, 2]},
+        "layout": {"time_steps": 5},
+    }
     sampler = multi._TrajectoryCycle({"file": entry}, "train", random.Random(7))
     samples = [sampler.next("p") for _ in range(15)]
     assert len({value[3] for value in samples[:3]}) == 3

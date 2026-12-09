@@ -1,6 +1,4 @@
-# Paper configuration for the Direct-QA prefix warm start used to initialize
-# the final cross-attention memory. This is not the final inference interface.
-# Required: FIELD_TO_LLM_ROOT and FIELD_TO_LLM_ALIGNMENT_CHECKPOINT.
+# Spatial-prefix QA initialization for the supplementary MCQ comparison.
 
 storage:
   hf_home: ${FIELD_TO_LLM_ROOT}/hf_cache

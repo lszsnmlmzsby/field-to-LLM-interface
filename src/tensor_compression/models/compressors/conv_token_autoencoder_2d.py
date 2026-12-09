@@ -58,7 +58,7 @@ class ConvTokenAutoencoder2D(BaseCompressionModel):
         latent_grid = tuple(int(x) for x in model_cfg["latent_grid"])
         multipliers = [int(x) for x in model_cfg["channel_multipliers"]]
         levels = len(multipliers)
-        down_factor = 2 ** levels
+        down_factor = 2**levels
         if input_size[0] != latent_grid[0] * down_factor or input_size[1] != latent_grid[1] * down_factor:
             raise ValueError(
                 "input_size must equal latent_grid multiplied by total downsampling factor. "
@@ -123,7 +123,11 @@ class ConvTokenAutoencoder2D(BaseCompressionModel):
         ]
         reversed_multipliers = list(reversed(multipliers))
         for idx, mult in enumerate(reversed_multipliers):
-            out_channels = base_channels * reversed_multipliers[idx + 1] if idx + 1 < len(reversed_multipliers) else base_channels
+            out_channels = (
+                base_channels * reversed_multipliers[idx + 1]
+                if idx + 1 < len(reversed_multipliers)
+                else base_channels
+            )
             decoder_layers.append(
                 nn.ConvTranspose2d(
                     current_channels,

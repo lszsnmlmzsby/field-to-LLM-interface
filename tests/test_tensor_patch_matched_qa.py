@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from scripts.build_tensor_patch_matched_qa import (
+from tensor_compression.workflows.build_matched_mcq import (
     assign_spatial_families,
     build_state_records,
     evaluation_record_replay,
@@ -119,8 +119,7 @@ def _write_latent_fixture(
 
 def _extreme_record(source: dict) -> dict:
     question = (
-        "The tensor soft tokens encode the standardized matrix. "
-        "Which quadrant contains the maximum value?"
+        "The tensor soft tokens encode the standardized matrix. " "Which quadrant contains the maximum value?"
     )
     return {
         **source,
@@ -173,11 +172,10 @@ def test_matched_builder_emits_nine_atomic_records_without_numeric_shortcuts() -
     normalized_specs = [record["matched_group"]["query_spec"] for record in records[:3]]
     raw_specs = [record["matched_group"]["query_spec"] for record in records[3:6]]
     assert normalized_specs == raw_specs
-    assert [record["answer"] for record in records[:3]] != [
-        record["answer"] for record in records[3:6]
-    ]
+    assert [record["answer"] for record in records[:3]] != [record["answer"] for record in records[3:6]]
     assert all(
-        set(record["prompt_data"]) >= {
+        set(record["prompt_data"])
+        >= {
             "field",
             "mean",
             "std",
@@ -192,9 +190,9 @@ def test_matched_builder_emits_nine_atomic_records_without_numeric_shortcuts() -
     for group in (records[:3], records[3:6]):
         audit = numeric_group_rank_audit(group)
         assert audit["distractor_numeric_rank_1_based"] in {1, 2, 3, 4}
-        assert sorted(audit["correct_numeric_ranks_1_based"] + [
-            audit["distractor_numeric_rank_1_based"]
-        ]) == [1, 2, 3, 4]
+        assert sorted(
+            audit["correct_numeric_ranks_1_based"] + [audit["distractor_numeric_rank_1_based"]]
+        ) == [1, 2, 3, 4]
 
 
 def test_preserved_z_accepts_constant_patch_when_metadata_declares_it(tmp_path: Path) -> None:
@@ -317,10 +315,7 @@ def test_evaluation_replay_rejects_weak_or_duplicate_point_comparisons() -> None
     values = torch.zeros(16, 16)
     values[1, 2] = -1.0
     values[7, 8] = 1.0
-    strong_query = (
-        "Which location has the larger value: A at row 2, column 3, "
-        "or B at row 8, column 9?"
-    )
+    strong_query = "Which location has the larger value: A at row 2, column 3, " "or B at row 8, column 9?"
     strong = {
         **source,
         "task_type": "point_compare",
@@ -338,10 +333,7 @@ def test_evaluation_replay_rejects_weak_or_duplicate_point_comparisons() -> None
     assert weak["eligible"] is False
     assert weak["reason"] == "insufficient_point_compare_stored_fp16_gap"
 
-    duplicate_query = (
-        "Which location has the larger value: A at row 2, column 3, "
-        "or B at row 2, column 3?"
-    )
+    duplicate_query = "Which location has the larger value: A at row 2, column 3, " "or B at row 2, column 3?"
     duplicate = evaluation_record_replay(
         {**strong, "query": duplicate_query, "question": duplicate_query},
         values,
@@ -386,8 +378,7 @@ def test_evaluation_replay_validates_region_gap_and_answer() -> None:
     [
         (
             "normalized_point_value",
-            "Which option is closest to z at row 2, column 3? "
-            "Options: A: -1; B: 0; C: 1; D: 2.",
+            "Which option is closest to z at row 2, column 3? " "Options: A: -1; B: 0; C: 1; D: 2.",
             "C",
         ),
         (
@@ -492,9 +483,7 @@ def test_numeric_rank_summary_rejects_a_fixed_distractor_rank() -> None:
                     "task_type": task,
                     "distractor_label": "ABCD"[index % 4],
                     "distractor_numeric_rank_1_based": rank,
-                    "correct_numeric_ranks_1_based": [
-                        value for value in (1, 2, 3, 4) if value != rank
-                    ],
+                    "correct_numeric_ranks_1_based": [value for value in (1, 2, 3, 4) if value != rank],
                 }
             )
             fixed.append(

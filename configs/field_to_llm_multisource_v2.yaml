@@ -1,6 +1,4 @@
-# Complete sources; one immutable QA dataset shared by fresh 1x1 and 2x2 runs.
-# Expanded capability experiment: H,W=1..128; 425984 training crops; two epochs; no IID.
-# Current source budget: INS + acoustic + Euler openBC + Gray-Scott; no periodicBC.
+# Four-source numerical QA: rectangular fields, 425,984 training crops, two epochs.
 model:
   name_or_path: Qwen/Qwen2.5-14B-Instruct
   torch_dtype: bfloat16
@@ -46,7 +44,7 @@ generation:
   line_counts: [2, 3, 4, 5]
   region_shapes: [[1, 1], [1, 2], [2, 1], [2, 2]]
   statistic_region_shapes: [[1, 1], [1, 2], [2, 1], [2, 2], [4, 4]]
-  template_variants: [0, 1]  # Retained for the legacy protocol; program renderer uses named families.
+  template_variants: [0, 1]
   query_program:
     enabled: true
     tasks_per_state: 11
@@ -101,9 +99,7 @@ cross_attention:
   gate_init: 0.0
 training:
   epochs: 2
-  # Global upper bound, NOT per GPU; independent of the number of ranks.
-  # Length balancing may assign different question counts to each rank.
-  batch_size: 48
+  batch_size: 48  # Global question limit per optimizer update.
   gradient_accumulation_steps: 1
   lr: 5.0e-5
   gate_lr: 5.0e-4
@@ -112,8 +108,6 @@ training:
   min_lr_ratio: 0.2
   grad_clip_norm: 1.0
   value_reconstruction_weight: 0.01
-  # 32-point region_first questions can exceed 768 native Qwen tokens.
-  # This is a rejection limit, not fixed padding; verify the complete QA corpus.
   max_prompt_tokens: 2048
   max_target_tokens: 256
   log_interval: 20
@@ -124,27 +118,14 @@ evaluation:
   use_cache: true
 runtime:
   seed: 42
-  # Actual local batches use dynamic text padding. OOM retries split the same
-  # global update into smaller chunks without dropping/truncating any question.
   max_micro_batch_size: 8
   auto_micro_batch: true
-  # Per-rank area/text buckets replace a permanently reduced global micro cap.
-  # Global question membership, optimizer updates and two epochs stay unchanged.
   adaptive_micro_batch: true
-  # Preserve each global batch's membership. Balance homogeneous text chunks
-  # across ranks, then sort locally to reduce padding and straggler time.
   length_balanced_batches: true
-  # A conservative padded-text budget, NOT a truncation limit or VRAM guarantee.
-  # E.g. 300-token questions may use 8; 700-token questions use at most 4.
-  micro_batch_token_budget: 4096
-  # Conservative reference: score every question with serial generation per GPU.
-  # Batched generation remains opt-in; a spot check cannot prove full BF16 parity.
+  micro_batch_token_budget: 4096  # Padded tokens per local microbatch.
   eval_batch_size: 1
-  # Used only if evaluation batching is explicitly enabled. On a mismatch,
-  # that rank falls back to serial for the remaining evaluation.
   eval_parity_check_questions: 32
-  # Compact token arrays plus conservative per-entry accounting. No model graphs.
-  token_cache_bytes: 2147483648
+  token_cache_bytes: 2147483648  # Accounted token and cache-key storage.
   token_cache_entries: 2000000
 profiles:
   smoke:
@@ -156,7 +137,6 @@ profiles:
     generation:
       train_states: 160
       eval_states: 320
-      # Small integration check, including the new program and task paths.
       query_program:
         tasks_per_state: 4
         read_count_max: 8

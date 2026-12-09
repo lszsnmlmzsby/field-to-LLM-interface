@@ -1,4 +1,5 @@
-"""Complete INS-Tracer validation; local SHA256 is not a publisher checksum."""
+"""Complete INS-Tracer download, integrity checks, and local SHA256 receipts."""
+
 from __future__ import annotations
 
 import hashlib
@@ -10,8 +11,11 @@ import numpy as np
 
 FILENAME = "dedalus_v5.1_Baseline2D_INSTracer_icA_noP_db1_nu0.001D0.01_seed0.hdf5"
 URL = "http://data-download.obs.cn-northeast-227.dlaicc.com/dedalus_v5.1/Baseline2D/" + FILENAME
-SOURCE = {"url": URL, "bytes": 20250643760,
-          "fields": {name: [1000, 101, 128, 128] for name in ("sol/u", "sol/v", "sol/b")}}
+SOURCE = {
+    "url": URL,
+    "bytes": 20250643760,
+    "fields": {name: [1000, 101, 128, 128] for name in ("sol/u", "sol/v", "sol/b")},
+}
 
 
 def sha256(path):
@@ -50,20 +54,31 @@ def inspect_complete(path, source=SOURCE):
             raise ValueError("Trajectory count metadata differs")
         for key, size in (("coord/t", t), ("coord/x", h), ("coord/y", w)):
             coordinates = np.asarray(handle[key][()]).reshape(-1)
-            if coordinates.size != size or not np.isfinite(coordinates).all() or not np.all(np.diff(coordinates) > 0):
+            if (
+                coordinates.size != size
+                or not np.isfinite(coordinates).all()
+                or not np.all(np.diff(coordinates) > 0)
+            ):
                 raise ValueError(f"Invalid coordinates: {key}")
     print("Computing SHA256 over the complete file...", flush=True)
-    return {"source": source, "sha256": sha256(path), "finite_values_scanned": counts,
-            "publisher_checksum": None,
-            "verification": "complete_byte_count_hdf5_layout_full_finite_scan_and_local_sha256"}
+    return {
+        "source": source,
+        "sha256": sha256(path),
+        "finite_values_scanned": counts,
+        "publisher_checksum": None,
+        "verification": "complete_byte_count_hdf5_layout_full_finite_scan_and_local_sha256",
+    }
 
 
 def verify_receipt(path):
     path = Path(path)
     receipt = json.loads(receipt_path(path).read_text(encoding="utf-8"))
     expected_counts = {k: int(np.prod(v)) for k, v in SOURCE["fields"].items()}
-    if (receipt.get("source") != SOURCE or path.stat().st_size != SOURCE["bytes"]
-            or receipt.get("finite_values_scanned") != expected_counts):
+    if (
+        receipt.get("source") != SOURCE
+        or path.stat().st_size != SOURCE["bytes"]
+        or receipt.get("finite_values_scanned") != expected_counts
+    ):
         raise ValueError("Complete INS-Tracer validation receipt does not match the source")
     print("Checking complete INS-Tracer SHA256 before building QA...", flush=True)
     if sha256(path) != receipt["sha256"]:

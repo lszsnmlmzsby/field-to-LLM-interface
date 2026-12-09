@@ -76,4 +76,6 @@ def require_args(args: Any, required: Sequence[str]) -> None:
     missing = [name for name in required if getattr(args, name, None) in {None, ""}]
     if missing:
         formatted = ", ".join(f"--{name.replace('_', '-')}" for name in missing)
-        raise ValueError(f"Missing required argument(s): {formatted}. Pass them directly or through --config.")
+        raise ValueError(
+            f"Missing required argument(s): {formatted}. Pass them directly or through --config."
+        )

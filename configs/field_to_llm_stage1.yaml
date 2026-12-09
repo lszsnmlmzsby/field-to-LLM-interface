@@ -1,8 +1,4 @@
-# Paper configuration for Stage 1 and the two QA-data build steps.
-# Required environment variables:
-#   FIELD_TO_LLM_ROOT
-#   PDEBENCH_HDF5
-#   FIELD_TO_LLM_ALIGNMENT_CHECKPOINT (after Stage 1 finishes)
+# Field-text alignment and MCQ data preparation.
 
 storage:
   hf_home: ${FIELD_TO_LLM_ROOT}/hf_cache
@@ -85,11 +81,12 @@ patch_alignment:
   distributed_timeout_seconds: 1800
   llm_gradient_checkpointing: true
 
-  encoder_source: patch_ae_config
-  train_patch_ae: true
-  freeze_patch_ae_after_pretrain: false
+  encoder_source: checkpoint
+  compressor_checkpoint: ${FIELD_TO_LLM_ENCODER_CHECKPOINT}
+  train_patch_ae: false
+  freeze_patch_ae_after_pretrain: true
   alignment_patch_ae_lr_scale: 0.1
-  patch_ae_pretrain_epochs: 2
+  patch_ae_pretrain_epochs: 0
   patch_ae_pretrain_batch_size: 256
   resize_patch_to_compressor_input: false
   patch_encoder:

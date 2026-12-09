@@ -1,6 +1,4 @@
-# Primary Direct-Cross ablation: train the final full-grid cross-attention path
-# from raw fields without Stage-1 or Direct-QA model initialization.
-# Required: FIELD_TO_LLM_ROOT and PDEBENCH_HDF5.
+# Main five-task MCQ model: random field-interface initialization.
 
 storage:
   hf_home: ${FIELD_TO_LLM_ROOT}/hf_cache
@@ -17,8 +15,6 @@ data:
   input_source: raw_hdf5
   hdf5_path: ${PDEBENCH_HDF5}
   patch_size: 16
-  # Matched-QA targets were constructed from the preserved FP16 value channel.
-  # Round the runtime-normalized raw patch identically without opening that cache.
   raw_normalized_dtype: float16
   qa_dir: ${FIELD_TO_LLM_ROOT}/data/matched_patch_qa
   train_split: train
@@ -80,7 +76,7 @@ training:
   run_name: direct_cross_from_scratch
   output_root: ${FIELD_TO_LLM_ROOT}/runs
   epochs: 2
-  max_updates: 3000
+  max_updates: 31938
   batch_size: 3
   gradient_accumulation_steps: 1
   questions_per_state_group: 3
@@ -118,8 +114,8 @@ runtime:
   serialize_llm_loading: true
   low_cpu_mem_usage: true
   min_host_memory_available_gib: 16
-  max_wall_clock_hours: 8.0
-  final_eval_reserve_minutes: 70
+  max_wall_clock_hours: 0.0
+  final_eval_reserve_minutes: 0
   save_every_updates: 1000
   resume: null
   console_progress: true

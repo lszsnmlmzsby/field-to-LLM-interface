@@ -23,4 +23,3 @@ class BaseCompressionModel(nn.Module, ABC):
 
     def forward(self, inputs: torch.Tensor) -> dict:
         return self.reconstruct(inputs)
-

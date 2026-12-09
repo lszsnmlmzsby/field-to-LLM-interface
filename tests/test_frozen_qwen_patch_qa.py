@@ -16,7 +16,7 @@ for search_path in (PROJECT_ROOT, PROJECT_ROOT / "src"):
     if str(search_path) not in sys.path:
         sys.path.insert(0, str(search_path))
 
-import scripts.evaluate_frozen_qwen_patch_qa as baseline  # noqa: E402
+import tensor_compression.workflows.baseline_mcq as baseline  # noqa: E402
 from tensor_compression.downstream.patch_qa_prompt import build_prompt  # noqa: E402
 
 
@@ -414,10 +414,7 @@ class FrozenQwenPatchQATests(unittest.TestCase):
 
     def test_exact_distributed_sampler_has_no_padding_or_repeats(self) -> None:
         dataset = list(range(11))
-        shards = [
-            list(baseline.ExactDistributedEvalSampler(dataset, rank, 4))
-            for rank in range(4)
-        ]
+        shards = [list(baseline.ExactDistributedEvalSampler(dataset, rank, 4)) for rank in range(4)]
         flattened = [index for shard in shards for index in shard]
         self.assertEqual(sorted(flattened), list(range(11)))
         self.assertEqual(len(flattened), len(set(flattened)))
@@ -529,7 +526,7 @@ class FrozenQwenPatchQATests(unittest.TestCase):
             baseline.audit_frozen_qwen(model, torch.float32)
 
     def test_script_loads_tensor_payload_but_has_no_training_or_adapter_path(self) -> None:
-        source = (PROJECT_ROOT / "scripts" / "evaluate_frozen_qwen_patch_qa.py").read_text(
+        source = (PROJECT_ROOT / "src" / "tensor_compression" / "workflows" / "baseline_mcq.py").read_text(
             encoding="utf-8"
         )
         self.assertNotIn("train_tensor_llm_adapter", source)

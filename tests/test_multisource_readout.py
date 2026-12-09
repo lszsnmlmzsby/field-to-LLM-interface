@@ -1,4 +1,5 @@
-"""Tiny synthetic HDF5 integration fixtures, not evidence of remote Qwen readiness."""
+"""Synthetic HDF5 fixtures for source verification, crop replay, and split accounting."""
+
 from __future__ import annotations
 
 import copy
@@ -21,7 +22,13 @@ from tensor_compression.downstream import ins_tracer_source
 from tensor_compression.downstream.point_readout import TASKS, normalize_field
 from tensor_compression.downstream.point_readout_data import PointReadoutDataset, build_dataset
 from tensor_compression.downstream.the_well_source import (
-    DATASETS, MANIFEST_NAME, atomic_json, finalize_receipt, hash_file, manifest_from_info, verify_file,
+    DATASETS,
+    MANIFEST_NAME,
+    atomic_json,
+    finalize_receipt,
+    hash_file,
+    manifest_from_info,
+    verify_file,
 )
 
 
@@ -68,41 +75,74 @@ def config(tmp_path, monkeypatch):
         fields = ["t0_fields/pressure", "t1_fields/velocity"]
         if number == 0:
             fields += ["t0_fields/density"]
-        if number == 3:
+        if dataset == "gray_scott_reaction_diffusion":
             fields = ["t0_fields/A", "t0_fields/B"]
-        sources.append({"id": dataset, "family": "euler" if number in (1, 2) else "acoustic" if number == 0 else "gray_scott",
-                        "kind": "the_well", "dataset": dataset, "path": str(root), "fields": fields})
+        sources.append(
+            {
+                "id": dataset,
+                "family": (
+                    "euler" if dataset.startswith("euler_") else "acoustic" if number == 0 else "gray_scott"
+                ),
+                "kind": "the_well",
+                "dataset": dataset,
+                "path": str(root),
+                "fields": fields,
+            }
+        )
     ins_path = tmp_path / "ins.hdf5"
     with h5py.File(ins_path, "w") as f:
         for index, key in enumerate(("sol/u", "sol/v", "sol/b")):
-            f.create_dataset(key, data=np.random.default_rng(index).normal(size=(20, 3, 4, 5)).astype("float32"))
-    receipt = {"source": {"fields": {key: [20, 3, 4, 5] for key in ("sol/u", "sol/v", "sol/b")}},
-               "sha256": hash_file(ins_path)[0], "verification": "tiny_test_fixture_only"}
+            f.create_dataset(
+                key, data=np.random.default_rng(index).normal(size=(20, 3, 4, 5)).astype("float32")
+            )
+    receipt = {
+        "source": {"fields": {key: [20, 3, 4, 5] for key in ("sol/u", "sol/v", "sol/b")}},
+        "sha256": hash_file(ins_path)[0],
+        "verification": "tiny_test_fixture_only",
+    }
     monkeypatch.setattr(ins_tracer_source, "verify_receipt", lambda path: receipt)
-    sources.insert(0, {"id": "ins", "family": "ins", "kind": "ins_tracer", "path": str(ins_path),
-                       "fields": ["sol/u", "sol/v", "sol/b"]})
-    return {"data": {"sources": sources, "max_open_hdf5": 2,
-                     "shape_sampling": {"height": [1, 4], "width": [1, 5], "seed": 20261020, "heldout_fraction": .2}},
-            "generation": {"seed": 22, "split_seed": 20260905, "tasks": list(TASKS),
-                           "train_states": 160, "eval_states": 320, "answer_decimals": 1,
-                           "absolute_tolerance": .2, "max_attempts_per_state": 200}}
+    sources.insert(
+        0,
+        {
+            "id": "ins",
+            "family": "ins",
+            "kind": "ins_tracer",
+            "path": str(ins_path),
+            "fields": ["sol/u", "sol/v", "sol/b"],
+        },
+    )
+    return {
+        "data": {
+            "sources": sources,
+            "max_open_hdf5": 2,
+            "shape_sampling": {"height": [1, 4], "width": [1, 5], "seed": 20261020, "heldout_fraction": 0.2},
+        },
+        "generation": {
+            "seed": 22,
+            "split_seed": 20260905,
+            "tasks": list(TASKS),
+            "train_states": 160,
+            "eval_states": 320,
+            "answer_decimals": 1,
+            "absolute_tolerance": 0.2,
+            "max_attempts_per_state": 200,
+        },
+    }
 
 
-@pytest.mark.parametrize("include_periodic", [False, True])
-def test_complete_multisource_build_replay_and_family_balance(config, tmp_path, include_periodic):
-    if not include_periodic:
-        config["data"]["sources"] = [s for s in config["data"]["sources"]
-                                     if s["id"] != "euler_multi_quadrants_periodicBC"]
+def test_complete_multisource_build_replay_and_family_balance(config, tmp_path):
     directory = tmp_path / "qa"
     metadata = build_dataset(config, None, directory)
-    assert metadata["family_state_counts"]["train"] == {"acoustic": 40, "euler": 40, "gray_scott": 40, "ins": 40}
-    assert metadata["source_state_counts"]["train"]["euler_multi_quadrants_openBC"] == (20 if include_periodic else 40)
-    if not include_periodic:
-        assert "euler_multi_quadrants_periodicBC" not in metadata["source"]["sources"]
-        assert metadata["source_state_counts"]["train"]["euler_multi_quadrants_openBC"] == metadata["source_state_counts"]["train"]["ins"]
+    assert metadata["family_state_counts"]["train"] == {
+        "acoustic": 40,
+        "euler": 40,
+        "gray_scott": 40,
+        "ins": 40,
+    }
+    assert metadata["source_state_counts"]["train"]["euler_multi_quadrants_openBC"] == 40
     assert metadata["static_state_counts"]["train"] > 0
     assert metadata["constant_state_counts"]["train"] > 0
-    assert metadata["leakage_audit"]["well_full_trajectory_hashes_checked"] == (48 if include_periodic else 36)
+    assert metadata["leakage_audit"]["well_full_trajectory_hashes_checked"] == 36
     observed_shapes = set()
     for split in ("train", "val", "test"):
         dataset = PointReadoutDataset(directory, None, split, cache_size=2)
@@ -114,13 +154,19 @@ def test_complete_multisource_build_replay_and_family_balance(config, tmp_path, 
         static = [s for s in dataset.states.values() if s["field"] == "t0_fields/density"]
         assert static and all(s["time_index"] is None for s in static)
         # Ordered vector component replay matches direct HDF indexing + normalizer.
-        state = next(s for s in dataset.states.values() if s["field"] == "t1_fields/velocity[1]" and s["split"] == split)
+        state = next(
+            s
+            for s in dataset.states.values()
+            if s["field"] == "t1_fields/velocity[1]" and s["split"] == split
+        )
         file_entry = metadata["source"]["files"][state["source_file_id"]]
         source = metadata["source"]["sources"][state["source_id"]]
         r, c = state["top_left"]
         h, w = state["grid_shape"]
         with h5py.File(Path(source["path_hint"]) / file_entry["path"], "r") as f:
-            raw = torch.from_numpy(f["t1_fields/velocity"][state["sample_index"], state["time_index"], r:r+h, c:c+w, 1])
+            raw = torch.from_numpy(
+                f["t1_fields/velocity"][state["sample_index"], state["time_index"], r : r + h, c : c + w, 1]
+            )
         expected, _ = normalize_field(raw, allow_singleton=True, allow_constant=True)
         assert torch.equal(dataset.field(state["state_ref"]), expected)
         dataset.close()
@@ -154,6 +200,7 @@ def test_missing_fields_and_out_of_source_bounds_fail_before_output(config, tmp_
 def test_cross_source_exact_trajectory_leak_rejected(config, tmp_path, monkeypatch):
     original = multi._well_receipt
     seen = {}
+
     def receipt(path, dataset):
         value = copy.deepcopy(original(path, dataset))
         for entry in value["files"]:
@@ -164,6 +211,7 @@ def test_cross_source_exact_trajectory_leak_rejected(config, tmp_path, monkeypat
             if dataset == DATASETS[1] and entry["split"] == "test":
                 entry["layout"]["trajectory_sha256"][0] = seen["hash"]
         return value
+
     monkeypatch.setattr(multi, "_well_receipt", receipt)
     with pytest.raises(ValueError, match="Identical full trajectory leaks"):
         multi.build_multisource_dataset(config, tmp_path / "leaky")
@@ -218,7 +266,7 @@ def test_original_source_audit_is_not_replaced_by_qa_cache(config, tmp_path):
     source = metadata["source"]["sources"][state["source_id"]]
     path = multi._file_path(source, entry)
     field = next(f for f in entry["selected_fields"] if f["label"] == state["field"])
-    index = ([state["sample_index"]] if field["sample_varying"] else [])
+    index = [state["sample_index"]] if field["sample_varying"] else []
     index += [state["time_index"]] if field["time_varying"] else []
     index += state["top_left"]
     index += [field["component"]] if field["component"] is not None else []

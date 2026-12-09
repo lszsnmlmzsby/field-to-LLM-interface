@@ -1,13 +1,9 @@
-"""Pinned, complete The Well sources and bounded-memory integrity inspection.
+"""Pinned The Well sources and bounded-memory integrity inspection.
 
-For HF sources, the publisher's LFS SHA256 verifies every HDF5 byte. Flatiron's
-official registry has no file checksums: its receipts explicitly report only
-complete byte counts, layout/finite checks and a locally computed SHA256.
-Subsequent receipt checks
-use size/mtime caches unless ``rehash=True``; they do not prove protection from
-deliberate timestamp-preserving edits. This module never treats an HTTP ETag as
-a publisher checksum and never treats a subset as a complete source.
-"""
+Hugging Face LFS hashes verify publisher content. Flatiron receipts record
+file size, HDF5 structure, finite-value checks, and local SHA256. Cached receipts
+use file size and modification time; rehash=True recomputes content hashes."""
+
 from __future__ import annotations
 
 import hashlib
@@ -29,7 +25,6 @@ import yaml
 DATASETS = (
     "acoustic_scattering_inclusions",
     "euler_multi_quadrants_openBC",
-    "euler_multi_quadrants_periodicBC",
     "gray_scott_reaction_diffusion",
 )
 # The active experiment keeps a single Euler source. Other supported sources
@@ -49,23 +44,31 @@ BUNDLED_MANIFEST_DIR = Path(__file__).resolve().parents[3] / "configs" / "source
 
 
 def canonical_hash(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    ).hexdigest()
 
 
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-                         encoding="utf-8")
+    temporary.write_text(
+        json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"
+    )
     os.replace(temporary, path)
 
 
 def safe_path(root, relative):
     pure = PurePosixPath(relative)
-    if (not relative or pure.is_absolute() or ".." in pure.parts or "\\" in relative
-            or ":" in relative or str(pure) != relative):
+    if (
+        not relative
+        or pure.is_absolute()
+        or ".." in pure.parts
+        or "\\" in relative
+        or ":" in relative
+        or str(pure) != relative
+    ):
         raise ValueError(f"Unsafe/noncanonical source path: {relative!r}")
     root = Path(root).resolve()
     result = root.joinpath(*pure.parts).resolve()
@@ -115,7 +118,16 @@ def manifest_from_info(dataset, info, metadata_endpoint="https://huggingface.co"
             excluded.append({"path": name, "reason": "auxiliary_visualization_or_non_source_asset"})
             continue
         if not is_hdf5 and PurePosixPath(name).suffix.lower() not in (
-                ".yaml", ".yml", ".json", ".md", ".txt", ".py", ".toml", ".cfg", ".ini"):
+            ".yaml",
+            ".yml",
+            ".json",
+            ".md",
+            ".txt",
+            ".py",
+            ".toml",
+            ".cfg",
+            ".ini",
+        ):
             if PurePosixPath(name).name not in ("LICENSE", "LICENSE.txt", ".gitattributes"):
                 excluded.append({"path": name, "reason": "auxiliary_visualization_or_non_source_asset"})
                 continue
@@ -131,15 +143,28 @@ def manifest_from_info(dataset, info, metadata_endpoint="https://huggingface.co"
             raise ValueError(f"Missing publisher LFS SHA256 for complete HDF5: {name}")
         if not sha256 and not (isinstance(blob, str) and re.fullmatch(r"[0-9a-f]{40}", blob)):
             raise ValueError(f"Missing Git blob checksum for metadata: {name}")
-        selected.append({"path": name, "split": split, "size_bytes": size,
-                         "sha256": sha256, "git_blob_sha1": None if sha256 else blob})
+        selected.append(
+            {
+                "path": name,
+                "split": split,
+                "size_bytes": size,
+                "sha256": sha256,
+                "git_blob_sha1": None if sha256 else blob,
+            }
+        )
     if not selected or any(not any(f["split"] == split for f in selected) for split in SPLITS):
         raise ValueError("A complete source must contain all official train, valid and test splits")
-    manifest = {"schema": MANIFEST_SCHEMA, "provider": "huggingface", "dataset": dataset, "repo_id": repo_id,
-                "revision": revision, "metadata_endpoint": _endpoint(metadata_endpoint),
-                "scope": "all_current_data_split_hdf5_and_text_metadata",
-                "files": sorted(selected, key=lambda f: f["path"]),
-                "excluded_files": sorted(excluded, key=lambda f: f["path"])}
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "provider": "huggingface",
+        "dataset": dataset,
+        "repo_id": repo_id,
+        "revision": revision,
+        "metadata_endpoint": _endpoint(metadata_endpoint),
+        "scope": "all_current_data_split_hdf5_and_text_metadata",
+        "files": sorted(selected, key=lambda f: f["path"]),
+        "excluded_files": sorted(excluded, key=lambda f: f["path"]),
+    }
     validate_manifest(manifest)
     return manifest
 
@@ -155,13 +180,17 @@ def fetch_manifest(dataset, revision="main", metadata_endpoint="https://huggingf
             if manifest["dataset"] != dataset or manifest.get("provider") != expected_provider:
                 raise ValueError("Bundled source manifest has wrong identity/provider")
             if revision not in ("main", manifest["revision"]):
-                raise ValueError(f"Bundled source registry is pinned; use --provider {expected_provider} with a new directory to choose another revision")
+                raise ValueError(
+                    f"Bundled source registry is pinned; use --provider {expected_provider} with a new directory to choose another revision"
+                )
             return manifest
     if provider == "flatiron" or (provider == "auto" and dataset == "euler_multi_quadrants_periodicBC"):
         return fetch_flatiron_manifest(dataset, None if revision == "main" else revision)
     endpoint = _endpoint(metadata_endpoint)
-    url = (f"{endpoint}/api/datasets/polymathic-ai/{dataset}/revision/"
-           f"{urllib.parse.quote(revision, safe='')}?blobs=true")
+    url = (
+        f"{endpoint}/api/datasets/polymathic-ai/{dataset}/revision/"
+        f"{urllib.parse.quote(revision, safe='')}?blobs=true"
+    )
     request = urllib.request.Request(url, headers={"User-Agent": "tensor-compression-source-verifier/1"})
     with urllib.request.urlopen(request, timeout=60) as response:
         info = json.load(response)
@@ -175,14 +204,18 @@ def _read_url(url):
 
 
 def head_fingerprint(url):
-    request = urllib.request.Request(url, method="HEAD",
-                                     headers={"User-Agent": "tensor-compression-source-verifier/1"})
+    request = urllib.request.Request(
+        url, method="HEAD", headers={"User-Agent": "tensor-compression-source-verifier/1"}
+    )
     with urllib.request.urlopen(request, timeout=60) as response:
         length = response.headers.get("Content-Length")
         if not length or not length.isdigit():
             raise ValueError(f"Publisher did not provide a byte count: {url}")
-        return {"size_bytes": int(length), "http_etag": response.headers.get("ETag"),
-                "http_last_modified": response.headers.get("Last-Modified")}
+        return {
+            "size_bytes": int(length),
+            "http_etag": response.headers.get("ETag"),
+            "http_last_modified": response.headers.get("Last-Modified"),
+        }
 
 
 def flatiron_manifest_from_registry(dataset, registry, revision, registry_sha256, head=head_fingerprint):
@@ -198,55 +231,81 @@ def flatiron_manifest_from_registry(dataset, registry, revision, registry_sha256
         if not source[split]:
             raise ValueError("Official registry must include all splits")
         targets.extend((split, url) for url in source[split])
+
     def describe(target):
         split, url = target
         if not url.startswith(prefix) or urllib.parse.urlsplit(url).query:
             raise ValueError(f"Registry URL is outside official dataset root: {url}")
-        relative = url[len(prefix):]
+        relative = url[len(prefix) :]
         safe_path(Path.cwd(), relative)
-        return {"path": relative, "split": split, "url": url, "sha256": None,
-                "git_blob_sha1": None, "publisher_checksum": None, **head(url)}
+        return {
+            "path": relative,
+            "split": split,
+            "url": url,
+            "sha256": None,
+            "git_blob_sha1": None,
+            "publisher_checksum": None,
+            **head(url),
+        }
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         entries = list(pool.map(describe, targets))
-    manifest = {"schema": MANIFEST_SCHEMA, "provider": "flatiron", "dataset": dataset,
-                "repo_id": "PolymathicAI/the_well", "revision": revision,
-                "metadata_endpoint": "https://raw.githubusercontent.com",
-                "registry_url": f"https://raw.githubusercontent.com/PolymathicAI/the_well/{revision}/the_well/utils/registry.yaml",
-                "registry_sha256": registry_sha256,
-                "scope": "all_files_in_pinned_official_registry_all_three_splits",
-                "checksum_limitation": "No published file checksum in official registry; full size/layout/finite scan and local SHA256 only. HTTP ETag is not a checksum.",
-                "files": sorted(entries, key=lambda item: item["path"]), "excluded_files": []}
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "provider": "flatiron",
+        "dataset": dataset,
+        "repo_id": "PolymathicAI/the_well",
+        "revision": revision,
+        "metadata_endpoint": "https://raw.githubusercontent.com",
+        "registry_url": f"https://raw.githubusercontent.com/PolymathicAI/the_well/{revision}/the_well/utils/registry.yaml",
+        "registry_sha256": registry_sha256,
+        "scope": "all_files_in_pinned_official_registry_all_three_splits",
+        "checksum_limitation": "No published file checksum in official registry; full size/layout/finite scan and local SHA256 only. HTTP ETag is not a checksum.",
+        "files": sorted(entries, key=lambda item: item["path"]),
+        "excluded_files": [],
+    }
     return validate_manifest(manifest)
 
 
 def fetch_flatiron_manifest(dataset, registry_revision=None):
     if registry_revision is None:
-        commits = json.loads(_read_url("https://api.github.com/repos/PolymathicAI/the_well/commits"
-                                      "?path=the_well/utils/registry.yaml&per_page=1"))
+        commits = json.loads(
+            _read_url(
+                "https://api.github.com/repos/PolymathicAI/the_well/commits"
+                "?path=the_well/utils/registry.yaml&per_page=1"
+            )
+        )
         registry_revision = commits[0]["sha"]
     if not re.fullmatch(r"[0-9a-f]{40}", registry_revision):
         raise ValueError("Flatiron registry revision must be a full GitHub commit SHA")
     url = f"https://raw.githubusercontent.com/PolymathicAI/the_well/{registry_revision}/the_well/utils/registry.yaml"
     content = _read_url(url)
     registry = yaml.safe_load(content)
-    return flatiron_manifest_from_registry(dataset, registry, registry_revision,
-                                           hashlib.sha256(content).hexdigest())
+    return flatiron_manifest_from_registry(
+        dataset, registry, registry_revision, hashlib.sha256(content).hexdigest()
+    )
 
 
 def validate_manifest(manifest):
     if manifest.get("schema") != MANIFEST_SCHEMA or manifest.get("dataset") not in DATASETS:
         raise ValueError("Unsupported The Well manifest")
     provider = manifest.get("provider", "huggingface")
-    expected_repo = "PolymathicAI/the_well" if provider == "flatiron" else "polymathic-ai/" + manifest["dataset"]
+    expected_repo = (
+        "PolymathicAI/the_well" if provider == "flatiron" else "polymathic-ai/" + manifest["dataset"]
+    )
     if provider not in ("huggingface", "flatiron") or manifest.get("repo_id") != expected_repo:
         raise ValueError("Source must be the official publisher repository")
     if not re.fullmatch(r"[0-9a-f]{40}", manifest.get("revision", "")):
         raise ValueError("Source revision must be pinned")
     if provider == "flatiron":
-        expected_registry = ("https://raw.githubusercontent.com/PolymathicAI/the_well/"
-                             + manifest["revision"] + "/the_well/utils/registry.yaml")
-        if (manifest.get("registry_url") != expected_registry
-                or not re.fullmatch(r"[0-9a-f]{64}", manifest.get("registry_sha256", ""))):
+        expected_registry = (
+            "https://raw.githubusercontent.com/PolymathicAI/the_well/"
+            + manifest["revision"]
+            + "/the_well/utils/registry.yaml"
+        )
+        if manifest.get("registry_url") != expected_registry or not re.fullmatch(
+            r"[0-9a-f]{64}", manifest.get("registry_sha256", "")
+        ):
             raise ValueError("Flatiron source must retain pinned official registry provenance")
     paths = set()
     for entry in manifest["files"]:
@@ -258,9 +317,14 @@ def validate_manifest(manifest):
         if not isinstance(entry["size_bytes"], int) or entry["size_bytes"] < 0:
             raise ValueError("Invalid manifest byte size")
         if entry["split"] is not None:
-            if (entry["split"] not in SPLITS or not path.startswith(f"data/{entry['split']}/")
-                    or not path.lower().endswith((".h5", ".hdf5"))
-                    or (provider == "huggingface" and not re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256") or ""))):
+            if (
+                entry["split"] not in SPLITS
+                or not path.startswith(f"data/{entry['split']}/")
+                or not path.lower().endswith((".h5", ".hdf5"))
+                or (
+                    provider == "huggingface" and not re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256") or "")
+                )
+            ):
                 raise ValueError("Invalid source split/checksum")
         elif path.lower().endswith((".h5", ".hdf5")):
             raise ValueError("HDF5 files must declare their official split")
@@ -288,7 +352,7 @@ def _boolean(attrs, key):
 
 def _blocks(dataset, prefix=(), max_bytes=64 * 1024**2):
     """Contiguous C-order slabs, bounded even for unusually large spatial axes."""
-    shape = dataset.shape[len(prefix):]
+    shape = dataset.shape[len(prefix) :]
     if not shape:
         yield np.asarray(dataset[prefix])
     elif int(np.prod(shape)) * dataset.dtype.itemsize <= max_bytes:
@@ -318,7 +382,9 @@ def _euler_trajectory_count(handle):
                 counts[ds.name.lstrip("/")] = int(ds.shape[0])
     required = {"t0_fields/density", "t0_fields/energy", "t0_fields/pressure", "t1_fields/momentum"}
     if not required.issubset(counts) or len(set(counts.values())) != 1:
-        raise ValueError(f"Cannot resolve Euler trajectory count: inconsistent/missing field sample axes {counts}")
+        raise ValueError(
+            f"Cannot resolve Euler trajectory count: inconsistent/missing field sample axes {counts}"
+        )
     return next(iter(counts.values())), counts
 
 
@@ -340,9 +406,15 @@ def inspect_hdf5(path, dataset_name=None, *, publisher_sha256_verified=False):
         corrections = []
         if n < 0 and name == "euler_multi_quadrants_openBC" and publisher_sha256_verified:
             actual_n, field_counts = _euler_trajectory_count(handle)
-            corrections.append({"attribute": "n_trajectories", "declared": n, "effective": actual_n,
-                                "policy": "publisher_sha256_verified_euler_negative_count_v1",
-                                "field_sample_counts": field_counts})
+            corrections.append(
+                {
+                    "attribute": "n_trajectories",
+                    "declared": n,
+                    "effective": actual_n,
+                    "policy": "publisher_sha256_verified_euler_negative_count_v1",
+                    "field_sample_counts": field_counts,
+                }
+            )
             n = actual_n
         dims = handle["dimensions"]
         axes = [_text(value) for value in dims.attrs["spatial_dims"]]
@@ -350,7 +422,8 @@ def inspect_hdf5(path, dataset_name=None, *, publisher_sha256_verified=False):
             raise ValueError(
                 f"Invalid trajectory/spatial axis metadata in {path}: "
                 f"n_trajectories={handle.attrs['n_trajectories']!r}, "
-                f"spatial_dims={dims.attrs['spatial_dims']!r}")
+                f"spatial_dims={dims.attrs['spatial_dims']!r}"
+            )
         spatial_shape = [int(dims[axis].shape[-1]) for axis in axes]
         steps = int(dims["time"].shape[-1])
         if min(spatial_shape + [steps]) < 1:
@@ -385,16 +458,33 @@ def inspect_hdf5(path, dataset_name=None, *, publisher_sha256_verified=False):
                 expected = ([n] if sample_varying else []) + ([steps] if time_varying else [])
                 expected += [s for s, varies in zip(spatial_shape, varying) if varies] + [2] * rank
                 if list(ds.shape) != expected:
-                    raise ValueError(f"Field shape/attribute mismatch {ds.name}: {list(ds.shape)} != {expected}")
+                    raise ValueError(
+                        f"Field shape/attribute mismatch {ds.name}: {list(ds.shape)} != {expected}"
+                    )
                 key = ds.name.lstrip("/")
-                field = {"key": key, "rank": rank, "sample_varying": sample_varying,
-                         "time_varying": time_varying, "dim_varying": varying,
-                         "shape": list(ds.shape), "dtype": str(ds.dtype), "components": 2**rank}
+                field = {
+                    "key": key,
+                    "rank": rank,
+                    "sample_varying": sample_varying,
+                    "time_varying": time_varying,
+                    "dim_varying": varying,
+                    "shape": list(ds.shape),
+                    "dtype": str(ds.dtype),
+                    "components": 2**rank,
+                }
                 fields.append(field)
-                header = json.dumps({"key": key, "shape": expected[1:] if sample_varying else expected,
-                                     "dtype": str(ds.dtype)}, sort_keys=True).encode()
-                initial_header = json.dumps({"key": key, "spatial_shape": spatial_shape,
-                                             "rank": rank, "dtype": str(ds.dtype)}, sort_keys=True).encode()
+                header = json.dumps(
+                    {
+                        "key": key,
+                        "shape": expected[1:] if sample_varying else expected,
+                        "dtype": str(ds.dtype),
+                    },
+                    sort_keys=True,
+                ).encode()
+                initial_header = json.dumps(
+                    {"key": key, "spatial_shape": spatial_shape, "rank": rank, "dtype": str(ds.dtype)},
+                    sort_keys=True,
+                ).encode()
                 total = 0
                 for trajectory in range(n if sample_varying else 1):
                     prefix = (trajectory,) if sample_varying else ()
@@ -420,12 +510,18 @@ def inspect_hdf5(path, dataset_name=None, *, publisher_sha256_verified=False):
             raise ValueError("No dynamic solution fields found")
         if corrections:
             print(json.dumps({"metadata_corrections": corrections, "file": str(path)}), flush=True)
-        return {"dataset_name": name, "n_trajectories": n, "time_steps": steps,
-                "spatial_dims": axes, "spatial_shape": spatial_shape, "fields": fields,
-                "finite_values_scanned": counts,
-                "trajectory_sha256": [d.hexdigest() for d in trajectory_digests],
-                "initial_state_sha256": [d.hexdigest() for d in initial_digests],
-                **({"metadata_corrections": corrections} if corrections else {})}
+        return {
+            "dataset_name": name,
+            "n_trajectories": n,
+            "time_steps": steps,
+            "spatial_dims": axes,
+            "spatial_shape": spatial_shape,
+            "fields": fields,
+            "finite_values_scanned": counts,
+            "trajectory_sha256": [d.hexdigest() for d in trajectory_digests],
+            "initial_state_sha256": [d.hexdigest() for d in initial_digests],
+            **({"metadata_corrections": corrections} if corrections else {}),
+        }
 
 
 def hash_file(path, *, git_blob=False):
@@ -451,20 +547,41 @@ def verify_file(path, entry, dataset_name):
     if entry.get("git_blob_sha1") and blob != entry["git_blob_sha1"]:
         raise ValueError(f"Publisher Git blob checksum mismatch: {path}")
     try:
-        layout = inspect_hdf5(path, dataset_name, publisher_sha256_verified=bool(entry.get("sha256"))) if entry["split"] else None
+        layout = (
+            inspect_hdf5(path, dataset_name, publisher_sha256_verified=bool(entry.get("sha256")))
+            if entry["split"]
+            else None
+        )
     except (ValueError, KeyError, OSError, TypeError) as exc:
-        checksum_status = ("publisher checksum passed" if entry.get("sha256") or entry.get("git_blob_sha1")
-                           else "byte count checked; no publisher checksum available")
-        raise ValueError(f"HDF5 verification failed for {path} ({checksum_status}): {exc}. "
-                         "Existing file preserved; do not delete or bypass validation.") from exc
+        checksum_status = (
+            "publisher checksum passed"
+            if entry.get("sha256") or entry.get("git_blob_sha1")
+            else "byte count checked; no publisher checksum available"
+        )
+        raise ValueError(
+            f"HDF5 verification failed for {path} ({checksum_status}): {exc}. "
+            "Existing file preserved; do not delete or bypass validation."
+        ) from exc
     after = path.stat()
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise ValueError(f"Source changed during verification: {path}")
     has_publisher_checksum = bool(entry.get("sha256") or entry.get("git_blob_sha1"))
-    verification = ("publisher_checksum_and_full_field_scan" if layout else "publisher_checksum") if has_publisher_checksum else (
-        "complete_byte_count_full_field_scan_local_sha256" if layout else "complete_byte_count_local_sha256")
-    return {**entry, "sha256": sha, "mtime_ns": after.st_mtime_ns, "layout": layout,
-            "verification": verification}
+    verification = (
+        ("publisher_checksum_and_full_field_scan" if layout else "publisher_checksum")
+        if has_publisher_checksum
+        else (
+            "complete_byte_count_full_field_scan_local_sha256"
+            if layout
+            else "complete_byte_count_local_sha256"
+        )
+    )
+    return {
+        **entry,
+        "sha256": sha,
+        "mtime_ns": after.st_mtime_ns,
+        "layout": layout,
+        "verification": verification,
+    }
 
 
 def file_receipt_path(root, entry):
@@ -476,27 +593,35 @@ def _cached_entry_ok(path, entry, record):
     if not path.exists():
         return False
     stat = path.stat()
-    checks = (bool(re.fullmatch(r"[0-9a-f]{64}", record.get("sha256") or "")),
-              record.get("path") == entry["path"], record.get("split") == entry["split"],
-              record.get("size_bytes") == entry["size_bytes"] == stat.st_size,
-              record.get("mtime_ns") == stat.st_mtime_ns,
-              record.get("git_blob_sha1") == entry.get("git_blob_sha1"),
-              not entry.get("sha256") or record.get("sha256") == entry["sha256"])
+    checks = (
+        bool(re.fullmatch(r"[0-9a-f]{64}", record.get("sha256") or "")),
+        record.get("path") == entry["path"],
+        record.get("split") == entry["split"],
+        record.get("size_bytes") == entry["size_bytes"] == stat.st_size,
+        record.get("mtime_ns") == stat.st_mtime_ns,
+        record.get("git_blob_sha1") == entry.get("git_blob_sha1"),
+        not entry.get("sha256") or record.get("sha256") == entry["sha256"],
+    )
     if not all(checks):
         return False
     if entry["split"]:
         layout = record.get("layout") or {}
         fields = layout.get("fields", [])
-        if (not fields or record.get("verification") not in ("publisher_checksum_and_full_field_scan",
-                                                            "complete_byte_count_full_field_scan_local_sha256")
-                or layout.get("finite_values_scanned") != {
-                    f["key"]: int(np.prod(f["shape"])) for f in fields}):
+        if (
+            not fields
+            or record.get("verification")
+            not in (
+                "publisher_checksum_and_full_field_scan",
+                "complete_byte_count_full_field_scan_local_sha256",
+            )
+            or layout.get("finite_values_scanned") != {f["key"]: int(np.prod(f["shape"])) for f in fields}
+        ):
             return False
     return True
 
 
 def download_file(url, partial, expected_size, retries=10, etag=None):
-    """Bounded retries; curl verifies resumed HTTP ranges and never marks complete."""
+    """Resume complete files with bounded retries and HTTP range verification."""
     partial = Path(partial)
     if retries < 0:
         raise ValueError("retries must be nonnegative")
@@ -509,9 +634,24 @@ def download_file(url, partial, expected_size, retries=10, etag=None):
             raise ValueError(f"Partial file exceeds publisher byte count: {partial}")
         if size == expected_size and partial.exists():
             return
-        command = ["curl", "-4", "--http1.1", "--fail", "--location", "--connect-timeout", "30",
-                   "--speed-limit", "1024", "--speed-time", "120", "--continue-at", "-",
-                   "--output", str(partial), url]
+        command = [
+            "curl",
+            "-4",
+            "--http1.1",
+            "--fail",
+            "--location",
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "120",
+            "--continue-at",
+            "-",
+            "--output",
+            str(partial),
+            url,
+        ]
         if etag:
             command[1:1] = ["--header", "If-Match: " + etag]
         result = subprocess.run(command, check=False)
@@ -521,7 +661,9 @@ def download_file(url, partial, expected_size, retries=10, etag=None):
             return
         if result.returncode not in {5, 6, 7, 18, 22, 28, 35, 52, 55, 56, 92} or attempt == retries:
             raise subprocess.CalledProcessError(result.returncode, command)
-        print(f"resume_retry={attempt + 1}/{retries} curl_exit={result.returncode} path={partial}", flush=True)
+        print(
+            f"resume_retry={attempt + 1}/{retries} curl_exit={result.returncode} path={partial}", flush=True
+        )
         time.sleep(min(10, 2 * (attempt + 1)))
 
 
@@ -531,7 +673,9 @@ def materialize_file(root, manifest, entry, endpoint, retries=10, verify_only=Fa
     cached_path = file_receipt_path(root, entry)
     if target.exists() and cached_path.exists() and not rehash:
         cached = json.loads(cached_path.read_text(encoding="utf-8"))
-        if cached.get("manifest_sha256") == canonical_hash(manifest) and _cached_entry_ok(target, entry, cached["file"]):
+        if cached.get("manifest_sha256") == canonical_hash(manifest) and _cached_entry_ok(
+            target, entry, cached["file"]
+        ):
             return cached["file"]
     if target.exists():
         candidate = target
@@ -539,12 +683,16 @@ def materialize_file(root, manifest, entry, endpoint, retries=10, verify_only=Fa
         raise FileNotFoundError(target)
     else:
         candidate = target.with_name(target.name + ".part")
-        url = entry.get("url") or (f"{_endpoint(endpoint)}/datasets/{manifest['repo_id']}/resolve/{manifest['revision']}/"
-                                   f"{urllib.parse.quote(entry['path'], safe='/')}")
+        url = entry.get("url") or (
+            f"{_endpoint(endpoint)}/datasets/{manifest['repo_id']}/resolve/{manifest['revision']}/"
+            f"{urllib.parse.quote(entry['path'], safe='/')}"
+        )
         if manifest.get("provider") == "flatiron":
             current = head_fingerprint(url)
             if any(current[key] != entry.get(key) for key in current):
-                raise ValueError("Publisher file changed since registry planning; use a new manifest/directory")
+                raise ValueError(
+                    "Publisher file changed since registry planning; use a new manifest/directory"
+                )
         download_file(url, candidate, entry["size_bytes"], retries, entry.get("http_etag"))
     record = verify_file(candidate, entry, manifest["dataset"])
     if candidate != target:
@@ -572,17 +720,28 @@ def finalize_receipt(root, manifest, records):
             for index, digest in enumerate(record["layout"]["trajectory_sha256"]):
                 previous = fingerprints.get(digest)
                 if previous is not None and previous[0] != record["split"]:
-                    raise ValueError(f"Exact complete trajectory overlaps official splits: {previous} and "
-                                     f"{record['split']}/{record['path']}:{index}; source remains unapproved")
+                    raise ValueError(
+                        f"Exact complete trajectory overlaps official splits: {previous} and "
+                        f"{record['split']}/{record['path']}:{index}; source remains unapproved"
+                    )
                 fingerprints[digest] = (record["split"], record["path"], index)
-    verification = ("all_manifest_files_publisher_checksums_full_field_finite_scans" if manifest.get("provider", "huggingface") == "huggingface"
-                    else "all_official_registry_files_byte_counts_full_field_finite_scans_local_sha256_no_publisher_checksum")
-    receipt = {"schema": RECEIPT_SCHEMA, "provider": manifest.get("provider", "huggingface"),
-               "dataset": manifest["dataset"], "repo_id": manifest["repo_id"],
-               "revision": manifest["revision"], "manifest_sha256": canonical_hash(manifest),
-               "verification": verification,
-               "split_file_counts": dict(split_counts), "split_trajectory_counts": dict(trajectory_counts),
-               "files": sorted(records, key=lambda f: f["path"])}
+    verification = (
+        "all_manifest_files_publisher_checksums_full_field_finite_scans"
+        if manifest.get("provider", "huggingface") == "huggingface"
+        else "all_official_registry_files_byte_counts_full_field_finite_scans_local_sha256_no_publisher_checksum"
+    )
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "provider": manifest.get("provider", "huggingface"),
+        "dataset": manifest["dataset"],
+        "repo_id": manifest["repo_id"],
+        "revision": manifest["revision"],
+        "manifest_sha256": canonical_hash(manifest),
+        "verification": verification,
+        "split_file_counts": dict(split_counts),
+        "split_trajectory_counts": dict(trajectory_counts),
+        "files": sorted(records, key=lambda f: f["path"]),
+    }
     atomic_json(root / RECEIPT_NAME, receipt)
     return receipt
 
@@ -592,10 +751,14 @@ def verify_dataset_receipt(root, dataset_name=None, *, rehash=False):
     root = Path(root)
     manifest = validate_manifest(json.loads((root / MANIFEST_NAME).read_text(encoding="utf-8")))
     receipt = json.loads((root / RECEIPT_NAME).read_text(encoding="utf-8"))
-    if (receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("manifest_sha256") != canonical_hash(manifest)
-            or receipt.get("dataset") != manifest["dataset"] or receipt.get("revision") != manifest["revision"]
-            or receipt.get("repo_id") != manifest["repo_id"]
-            or (dataset_name is not None and receipt["dataset"] != dataset_name)):
+    if (
+        receipt.get("schema") != RECEIPT_SCHEMA
+        or receipt.get("manifest_sha256") != canonical_hash(manifest)
+        or receipt.get("dataset") != manifest["dataset"]
+        or receipt.get("revision") != manifest["revision"]
+        or receipt.get("repo_id") != manifest["repo_id"]
+        or (dataset_name is not None and receipt["dataset"] != dataset_name)
+    ):
         raise ValueError("Complete source receipt differs from the pinned manifest")
     records = {r["path"]: r for r in receipt["files"]}
     if len(records) != len(receipt["files"]) or set(records) != {r["path"] for r in manifest["files"]}:
